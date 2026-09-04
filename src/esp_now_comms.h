@@ -31,11 +31,13 @@ typedef struct __attribute__((packed)) {
 void esp_now_init_comms(void);
 bool esp_now_send_state(ChokeState state);
 void esp_now_send_burst(ChokeState state);
+void esp_now_send_heartbeat_ack(void);
 void esp_now_reset_heartbeat(void);
 
 extern ControlPacket g_last_received_packet;
 extern volatile bool g_new_packet_received;
 extern uint8_t g_master_mac[6];
 extern uint8_t g_slave_mac[6];
+extern volatile unsigned long g_last_heartbeat_ack_time;
 
 #endif // ESPNOW_COMMS_H

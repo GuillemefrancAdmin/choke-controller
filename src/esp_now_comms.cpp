@@ -30,6 +30,9 @@ uint8_t g_slave_mac[6]  = {0x7C, 0x2C, 0x67, 0xD2, 0xEA, 0xD4};
 
 static uint32_t s_message_counter = 0;
 
+// Master heartbeat tracking (time of last ACK from slave)
+volatile unsigned long g_last_heartbeat_ack_time = 0;
+
 // ==========================================================================
 // Peer MAC selection
 // ==========================================================================
@@ -65,13 +68,12 @@ static void on_receive_callback(const uint8_t* mac, const uint8_t* data, int len
         return;
     }
 
-    // Validate source MAC (slave only accepts from configured master)
-#if NODE_ROLE == SLAVE
-    if (memcmp(mac, g_master_mac, 6) != 0) {
+    // Validate source MAC (only accept from paired peer)
+    uint8_t* expected_mac = (NODE_ROLE == MASTER) ? g_slave_mac : g_master_mac;
+    if (memcmp(mac, expected_mac, 6) != 0) {
         LOGD("ESP-NOW RX: ignored packet from unknown MAC " MACSTR, MAC2STR(mac));
         return;
     }
-#endif
 
     // Parse packet
     ControlPacket* pkt = (ControlPacket*)data;
@@ -105,7 +107,12 @@ static void on_receive_callback(const uint8_t* mac, const uint8_t* data, int len
     LOGD("ESP-NOW RX: state=%d msg=%lu uptime=%lu",
          pkt->state, pkt->message_id, pkt->uptime_ms);
 
-    // Update servo on slave
+    // Master: track heartbeat ACK from slave
+#if NODE_ROLE == MASTER
+    g_last_heartbeat_ack_time = millis();
+#endif
+
+    // Slave: update servo and reset failsafe
 #if NODE_ROLE == SLAVE
     servo_update_from_packet((ChokeState)pkt->state);
     failsafe_reset();
@@ -177,4 +184,16 @@ void esp_now_reset_heartbeat(void)
 {
     // Reset the heartbeat timer
     // Handled externally in main loop by tracking last_heartbeat time
+}
+// ==========================================================================
+// Heartbeat ACK (Slave sends to Master every ~1s)
+// ==========================================================================
+void esp_now_send_heartbeat_ack(void)
+{
+    ControlPacket pkt;
+    pkt.state     = (uint8_t)CHOKE_OFF;
+    pkt.message_id = s_message_counter++;
+    pkt.uptime_ms  = millis();
+
+    esp_now_send(get_peer_mac(), (uint8_t*)&pkt, sizeof(pkt));
 }

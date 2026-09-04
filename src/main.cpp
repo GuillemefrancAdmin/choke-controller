@@ -35,6 +35,8 @@ void setup()
 
 #if NODE_ROLE == MASTER
     gpio_init_master();
+    pinMode(MASTER_LED_GPIO, OUTPUT);
+    digitalWrite(MASTER_LED_GPIO, LOW);
     esp_now_init_comms();
     LOGI("Master node ready - waiting for switch input");
 #elif NODE_ROLE == SLAVE
@@ -55,7 +57,18 @@ void loop()
 {
 #if NODE_ROLE == MASTER
     static unsigned long last_heartbeat = 0;
+    static unsigned long led_on_time = 0;
     ChokeState current_state = read_switch_state();
+
+    // Flash LED for 50ms when heartbeat ACK received from slave
+    unsigned long ack_time = g_last_heartbeat_ack_time;
+    if (ack_time > led_on_time) {
+        digitalWrite(MASTER_LED_GPIO, HIGH);
+        led_on_time = ack_time;
+    }
+    if (led_on_time > 0 && millis() - led_on_time >= 50) {
+        digitalWrite(MASTER_LED_GPIO, LOW);
+    }
 
     if (state_has_changed(current_state))
     {
@@ -68,8 +81,17 @@ void loop()
         last_heartbeat = millis();
     }
 #elif NODE_ROLE == SLAVE
+    static unsigned long last_ack_time = 0;
+
     failsafe_check();
     failsafe_update_led();
+
+    // Send heartbeat ACK back to master every 1 second
+    if (millis() - last_ack_time >= 1000) {
+        esp_now_send_heartbeat_ack();
+        last_ack_time = millis();
+    }
+
     delay(1);
 #endif
 }

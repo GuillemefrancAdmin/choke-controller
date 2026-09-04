@@ -25,6 +25,12 @@
 #endif
 
 // ==========================================================================
+// Common Pin Mappings
+// ==========================================================================
+#define MASTER_LED_GPIO    8   // Master heartbeat LED (built-in pin)
+#define FAILSAFE_LED_GPIO  6   // Slave failsafe LED (optional)
+
+// ==========================================================================
 // Master Node - GPIO Pin Mappings
 // ==========================================================================
 #if NODE_ROLE == MASTER
@@ -53,9 +59,6 @@
 // Calculated duty cycles: duty = (pulse_us / 20000) * 1023
 #define PWM_DUTY_OFF      51    // (1000/20000)*1023 ≈ 51.15 → 51
 #define PWM_DUTY_ON       77    // (1500/20000)*1023 ≈ 76.73 → 77
-
-// LED indicator (optional)
-#define LED_GPIO          6
 #endif
 
 // ==========================================================================
