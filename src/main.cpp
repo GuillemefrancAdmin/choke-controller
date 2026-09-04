@@ -9,6 +9,7 @@
 
 #include "config.h"
 #include "debug.h"
+#include "config_nvm.h"
 
 #if NODE_ROLE == MASTER
 #include "gpio_master.h"
@@ -26,11 +27,23 @@ void setup()
     LOGI("Choke Controller v%s", FIRMWARE_VERSION);
     LOGI("Node Role: %s", (NODE_ROLE == MASTER) ? "MASTER" : "SLAVE");
 
+    nvm_init();
+
+    // Apply NVS configuration
+    g_debug_level = nvm_read_u8(NVS_KEY_DEBUG_LEVEL, NVS_DEFAULT_DEBUG_LEVEL);
+    LOGI("Debug level: %d", g_debug_level);
+
 #if NODE_ROLE == MASTER
     gpio_init_master();
     esp_now_init_comms();
     LOGI("Master node ready - waiting for switch input");
 #elif NODE_ROLE == SLAVE
+    // Load PWM calibration from NVS
+    uint16_t trim_off = nvm_read_u16(NVS_KEY_PWM_TRIM_OFF, NVS_DEFAULT_PWM_TRIM_OFF);
+    uint16_t trim_on  = nvm_read_u16(NVS_KEY_PWM_TRIM_ON, NVS_DEFAULT_PWM_TRIM_ON);
+    servo_set_calibration((int16_t)(trim_off - PWM_PULSE_OFF),
+                          (int16_t)(trim_on  - PWM_PULSE_ON));
+
     servo_init();
     esp_now_init_comms();
     failsafe_init();
@@ -46,18 +59,17 @@ void loop()
 
     if (state_has_changed(current_state))
     {
-        esp_now_send_state(current_state);
+        esp_now_send_burst(current_state);
         last_heartbeat = millis();
     }
-    else if (millis() - last_heartbeat >= 20)
+    else if (millis() - last_heartbeat >= ESPNOW_HEARTBEAT_MS)
     {
-        // 50 Hz heartbeat
         esp_now_send_state(current_state);
         last_heartbeat = millis();
     }
 #elif NODE_ROLE == SLAVE
-    // Slave: ESP-NOW receive callback handles state updates
-    // Servo position is managed in callback + failsafe ISR
+    failsafe_check();
+    failsafe_update_led();
     delay(1);
 #endif
 }

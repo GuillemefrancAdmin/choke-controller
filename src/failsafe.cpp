@@ -1,31 +1,127 @@
 /**
  * @file failsafe.cpp
- * @brief Loss-of-Signal Failsafe (stub)
+ * @brief Loss-of-Signal Failsafe Implementation
  *
- * Full implementation in Section 5.
+ * Implements 2-second watchdog timer using ESP32-C3 timer API.
+ * On timeout: sets servo to safe position (CHOKE_OFF/0°).
+ * On valid packet: resets timer, clears failsafe flag.
+ * Also manages optional LED indicator on GPIO 6.
  */
 
 #include "failsafe.h"
 #include "config.h"
+#include "debug.h"
+#include <Arduino.h>
+
+#if NODE_ROLE == SLAVE
+#include "servo_slave.h"
 
 volatile bool failsafe_active = false;
 
+static hw_timer_t* watchdog_timer = NULL;
+static unsigned long last_packet_time = 0;
+static uint32_t led_last_toggle = 0;
+static bool led_state = false;
+
+// ==========================================================================
+// Watchdog ISR
+// ==========================================================================
+static void ARDUINO_ISR_ATTR on_watchdog_timeout(void)
+{
+    failsafe_active = true;
+}
+
+// ==========================================================================
+// Initialization
+// ==========================================================================
 void failsafe_init(void)
 {
-    // Stub - full implementation in Section 5
+    LOGI("Initializing failsafe watchdog (%dms)...", FAILSAFE_TIMEOUT_MS);
+
+    // Create hardware timer: timer 0, prescaler 80 (1MHz tick from 80MHz), count up
+    watchdog_timer = timerBegin(0, 80, true);
+    if (watchdog_timer == NULL) {
+        LOGE("Failed to create failsafe timer");
+        return;
+    }
+
+    // Attach ISR (edge-triggered)
+    timerAttachInterrupt(watchdog_timer, &on_watchdog_timeout, true);
+
+    // Set alarm: FAILSAFE_TIMEOUT_MS converted to microseconds
+    timerAlarmWrite(watchdog_timer, FAILSAFE_TIMEOUT_MS * 1000ULL, false);
+    timerAlarmEnable(watchdog_timer);
+    timerStart(watchdog_timer);
+
+    failsafe_active = false;
+    last_packet_time = millis();
+
+    LOGI("Failsafe initialized. Timeout: %dms", FAILSAFE_TIMEOUT_MS);
 }
 
+// ==========================================================================
+// Timer Reset
+// ==========================================================================
 void failsafe_reset(void)
 {
-    failsafe_active = false;
+    if (watchdog_timer == NULL) return;
+
+    // Reset the watchdog countdown
+    timerWrite(watchdog_timer, 0);
+    timerAlarmWrite(watchdog_timer, FAILSAFE_TIMEOUT_MS * 1000ULL, false);
+    timerAlarmEnable(watchdog_timer);
+
+    last_packet_time = millis();
+
+    if (failsafe_active) {
+        LOGI("FAILSAFE RECOVERED: RF link restored at %lums", millis());
+        failsafe_active = false;
+    }
 }
 
+// ==========================================================================
+// Periodic Check (called from main loop)
+// ==========================================================================
 void failsafe_check(void)
 {
-    // Stub - full implementation in Section 5
+    if (!failsafe_active) return;
+
+    // Failsafe triggered - move servo to safe position
+    // This runs in loop context (ISR set the flag)
+    static bool servo_moved = false;
+
+    if (!servo_moved) {
+        LOGW("FAILSAFE: No packet received in %dms - moving to safe position (0°)",
+             FAILSAFE_TIMEOUT_MS);
+        set_servo_position(CHOKE_OFF);
+        servo_moved = true;
+    }
 }
 
+// ==========================================================================
+// LED Indicator (optional, GPIO 6)
+// ==========================================================================
 void failsafe_update_led(void)
 {
-    // Stub - full implementation in Section 5
+#if LED_GPIO
+    uint32_t now = millis();
+    uint32_t interval = failsafe_active
+        ? (1000 / FAILSAFE_LED_FAILSAFE_HZ)   // 200ms (5Hz)
+        : (1000 / FAILSAFE_LED_NORMAL_HZ);    // 1000ms (1Hz)
+
+    if (now - led_last_toggle >= interval) {
+        led_state = !led_state;
+        digitalWrite(LED_GPIO, led_state ? HIGH : LOW);
+        led_last_toggle = now;
+    }
+#endif
 }
+
+#else
+// Stubs for master build
+volatile bool failsafe_active = false;
+void failsafe_init(void) {}
+void failsafe_reset(void) {}
+void failsafe_check(void) {}
+void failsafe_update_led(void) {}
+#endif
