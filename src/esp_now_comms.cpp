@@ -25,8 +25,8 @@
 // ==========================================================================
 ControlPacket g_last_received_packet = {0};
 volatile bool g_new_packet_received = false;
-uint8_t g_master_mac[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF};
-uint8_t g_slave_mac[6]  = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06};
+uint8_t g_master_mac[6] = {0x10, 0x00, 0x3B, 0xD7, 0xAF, 0x68};
+uint8_t g_slave_mac[6]  = {0x7C, 0x2C, 0x67, 0xD2, 0xEA, 0xD4};
 
 static uint32_t s_message_counter = 0;
 
