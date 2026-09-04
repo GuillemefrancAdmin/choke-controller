@@ -29,9 +29,10 @@ void setup()
 
     nvm_init();
 
-    // Apply NVS configuration
+    // Apply NVS configuration (force DEBUG level for development)
     g_debug_level = nvm_read_u8(NVS_KEY_DEBUG_LEVEL, NVS_DEFAULT_DEBUG_LEVEL);
-    LOGI("Debug level: %d", g_debug_level);
+    g_debug_level = LOG_LEVEL_DEBUG;  // Force max verbosity during development
+    LOGI("Debug level: %d (forced DEBUG)", g_debug_level);
 
 #if NODE_ROLE == MASTER
     gpio_init_master();
@@ -58,6 +59,7 @@ void loop()
 #if NODE_ROLE == MASTER
     static unsigned long last_heartbeat = 0;
     static unsigned long led_on_time = 0;
+    static unsigned long last_status_log = 0;
     ChokeState current_state = read_switch_state();
 
     // Flash LED for 50ms when heartbeat ACK received from slave
@@ -70,8 +72,23 @@ void loop()
         digitalWrite(MASTER_LED_GPIO, LOW);
     }
 
+    // Periodic status log every 10 seconds
+    if (millis() - last_status_log >= 10000) {
+        unsigned long time_since_ack = (g_last_heartbeat_ack_time > 0) ? (millis() - g_last_heartbeat_ack_time) : 0;
+        LOGI("Status: state=%d, switch=%s, last_ack=%lums ago, msg_id=%lu",
+             current_state,
+             (current_state == CHOKE_ON) ? "ON" :
+             (current_state == CHOKE_OFF) ? "OFF" : "STANDBY",
+             time_since_ack,
+             g_last_received_packet.message_id);
+        last_status_log = millis();
+    }
+
     if (state_has_changed(current_state))
     {
+        LOGI("Switch changed to %s - sending burst",
+             (current_state == CHOKE_ON) ? "ON" :
+             (current_state == CHOKE_OFF) ? "OFF" : "STANDBY");
         esp_now_send_burst(current_state);
         last_heartbeat = millis();
     }
@@ -82,14 +99,26 @@ void loop()
     }
 #elif NODE_ROLE == SLAVE
     static unsigned long last_ack_time = 0;
+    static unsigned long last_status_log = 0;
 
     failsafe_check();
     failsafe_update_led();
 
     // Send heartbeat ACK back to master every 1 second
     if (millis() - last_ack_time >= 1000) {
+        LOGD("Sending heartbeat ACK to master");
         esp_now_send_heartbeat_ack();
         last_ack_time = millis();
+    }
+
+    // Periodic status log every 10 seconds
+    if (millis() - last_status_log >= 10000) {
+        LOGI("Status: servo=%s, failsafe=%s, last_pkt_msg=%lu, uptime=%lums",
+             (current_servo_position == CHOKE_ON) ? "90°" : "0°",
+             failsafe_active ? "ACTIVE" : "ok",
+             g_last_received_packet.message_id,
+             millis());
+        last_status_log = millis();
     }
 
     delay(1);

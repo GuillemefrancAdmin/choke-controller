@@ -31,7 +31,7 @@
 #define NVS_DEFAULT_PWM_TRIM_OFF        1000 // µs
 #define NVS_DEFAULT_PWM_TRIM_ON         1500 // µs
 #define NVS_DEFAULT_FAILSAFE_TIMEOUT_MS 2000 // ms
-#define NVS_DEFAULT_DEBUG_LEVEL         1    // ERRORS
+#define NVS_DEFAULT_DEBUG_LEVEL         4    // DEBUG (max verbosity for development)
 
 bool nvm_init(void);
 uint8_t nvm_read_u8(const char* key, uint8_t default_val);
