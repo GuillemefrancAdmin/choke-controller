@@ -27,8 +27,11 @@
 // ==========================================================================
 // Common Pin Mappings
 // ==========================================================================
-#define MASTER_LED_GPIO    8   // Master heartbeat LED (built-in pin)
-#define FAILSAFE_LED_GPIO  6   // Slave failsafe LED (optional)
+#define HEARTBEAT_LED_GPIO  8   // Built-in LED on ESP32-C3 SuperMini
+#define FAILSAFE_LED_GPIO   6   // Slave failsafe LED (optional, needs external LED)
+
+// Visible blink duration for heartbeat LED (milliseconds)
+#define HEARTBEAT_BLINK_MS  200
 
 // ==========================================================================
 // Master Node - GPIO Pin Mappings
