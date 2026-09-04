@@ -24,14 +24,13 @@
 #error "NODE_ROLE must be defined. Use -D NODE_ROLE=MASTER or -D NODE_ROLE=SLAVE"
 #endif
 
-// ==========================================================================
-// Common Pin Mappings
-// ==========================================================================
-#define HEARTBEAT_LED_GPIO  8   // Built-in LED on ESP32-C3 SuperMini
+// Built-in LED on ESP32-C3 SuperMini is a NeoPixel (WS2812 RGB).
+// Use LED_BUILTIN / RGB_BUILTIN from Arduino variant for control.
+// External slave failsafe LED:
 #define FAILSAFE_LED_GPIO   6   // Slave failsafe LED (optional, needs external LED)
 
 // Visible blink duration for heartbeat LED (milliseconds)
-#define HEARTBEAT_BLINK_MS  200
+#define HEARTBEAT_BLINK_MS  500
 
 // ==========================================================================
 // Master Node - GPIO Pin Mappings

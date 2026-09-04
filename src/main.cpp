@@ -34,16 +34,16 @@ void setup()
     g_debug_level = LOG_LEVEL_DEBUG;  // Force max verbosity during development
     LOGI("Debug level: %d (forced DEBUG)", g_debug_level);
 
-// Init LEDs on both roles
+// Init LEDs on both roles (NeoPixel built-in LED)
 #if NODE_ROLE == MASTER
     gpio_init_master();
-    pinMode(HEARTBEAT_LED_GPIO, OUTPUT);
-    digitalWrite(HEARTBEAT_LED_GPIO, LOW);
+    pinMode(LED_BUILTIN, OUTPUT);
+    digitalWrite(LED_BUILTIN, LOW);
     esp_now_init_comms();
     LOGI("Master node ready - waiting for switch input");
 #elif NODE_ROLE == SLAVE
-    pinMode(HEARTBEAT_LED_GPIO, OUTPUT);
-    digitalWrite(HEARTBEAT_LED_GPIO, LOW);
+    pinMode(LED_BUILTIN, OUTPUT);
+    digitalWrite(LED_BUILTIN, LOW);
 
     // Load PWM calibration from NVS
     uint16_t trim_off = nvm_read_u16(NVS_KEY_PWM_TRIM_OFF, NVS_DEFAULT_PWM_TRIM_OFF);
@@ -66,14 +66,14 @@ void loop()
     static unsigned long last_status_log = 0;
     ChokeState current_state = read_switch_state();
 
-    // Master: blink LED for 200ms when heartbeat ACK received from slave
+    // Master: blink LED for 500ms when heartbeat ACK received from slave
     unsigned long ack_time = g_last_heartbeat_ack_time;
     if (ack_time > led_on_time) {
-        digitalWrite(HEARTBEAT_LED_GPIO, HIGH);
+        digitalWrite(LED_BUILTIN, HIGH);
         led_on_time = ack_time;
     }
     if (led_on_time > 0 && millis() - led_on_time >= HEARTBEAT_BLINK_MS) {
-        digitalWrite(HEARTBEAT_LED_GPIO, LOW);
+        digitalWrite(LED_BUILTIN, LOW);
     }
 
     // Periodic status log every 10 seconds
@@ -109,17 +109,17 @@ void loop()
     failsafe_check();
     failsafe_update_led();
 
-    // Slave: send heartbeat ACK every 1s and blink LED for 200ms
+    // Slave: send heartbeat ACK every 1s and blink LED for 500ms
     if (millis() - last_ack_time >= 1000) {
         LOGD("Sending heartbeat ACK to master");
-        digitalWrite(HEARTBEAT_LED_GPIO, HIGH);
+        digitalWrite(LED_BUILTIN, HIGH);
         led_on_time = millis();
         esp_now_send_heartbeat_ack();
         last_ack_time = millis();
     }
-    // Turn off LED after 200ms blink
+    // Turn off LED after 500ms blink
     if (led_on_time > 0 && millis() - led_on_time >= HEARTBEAT_BLINK_MS) {
-        digitalWrite(HEARTBEAT_LED_GPIO, LOW);
+        digitalWrite(LED_BUILTIN, LOW);
         led_on_time = 0;
     }
 
