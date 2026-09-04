@@ -1,0 +1,20 @@
+# PlatformIO build artifacts
+.pio/
+build/
+
+# Compiled binaries
+*.bin
+*.elf
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS files
+Thumbs.db
+.DS_Store
+
+# Environment
+.env
