@@ -32,6 +32,14 @@ void setup()
     pinMode(HEARTBEAT_LED_PIN, OUTPUT);
     digitalWrite(HEARTBEAT_LED_PIN, LOW);
 
+    // Startup LED sequence: 3 long blinks to confirm boot
+    for (int i = 0; i < 3; i++) {
+        digitalWrite(HEARTBEAT_LED_PIN, HIGH);
+        delay(500);
+        digitalWrite(HEARTBEAT_LED_PIN, LOW);
+        delay(200);
+    }
+
     nvm_init();
     g_debug_level = LOG_LEVEL_DEBUG;
 
