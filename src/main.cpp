@@ -20,9 +20,11 @@
 #include "failsafe.h"
 #endif
 
-// Built-in NeoPixel LED helper (ESP32-C3 SuperMini - WS2812 on GPIO 8)
-static inline void led_on()   { neopixelWrite(RGB_BUILTIN, 64, 64, 64); }
-static inline void led_off()  { neopixelWrite(RGB_BUILTIN, 0, 0, 0); }
+// Built-in LED detection
+#define HEARTBEAT_LED_PIN  2  // Try GPIO 2 first (common on some SuperMini)
+static inline void led_on()   { digitalWrite(HEARTBEAT_LED_PIN, HIGH); }
+static inline void led_off()  { digitalWrite(HEARTBEAT_LED_PIN, LOW); }
+static inline void led_init() { pinMode(HEARTBEAT_LED_PIN, OUTPUT); led_off(); }
 
 void setup()
 {
@@ -30,6 +32,22 @@ void setup()
 
     LOGI("Choke Controller v%s", FIRMWARE_VERSION);
     LOGI("Node Role: %s", (NODE_ROLE == MASTER) ? "MASTER" : "SLAVE");
+
+    // === LED DETECTION TEST ===
+    // Try flashing known LED pins to see which one blinks
+    int led_pins[] = {8, 7, 10, 3, 1};
+    for (int i = 0; i < 5; i++) {
+        pinMode(led_pins[i], OUTPUT);
+        digitalWrite(led_pins[i], HIGH);
+        delay(200);
+        digitalWrite(led_pins[i], LOW);
+        delay(200);
+    }
+    // Also try RGB_BUILTIN (NeoPixel) path
+    neopixelWrite(RGB_BUILTIN, 64, 0, 0); delay(300);  // Red
+    neopixelWrite(RGB_BUILTIN, 0, 64, 0); delay(300);  // Green
+    neopixelWrite(RGB_BUILTIN, 0, 0, 0);               // Off
+    // ==========================
 
     nvm_init();
 
@@ -41,11 +59,9 @@ void setup()
 // Init LEDs on both roles (NeoPixel built-in LED)
 #if NODE_ROLE == MASTER
     gpio_init_master();
-    led_off();
     esp_now_init_comms();
     LOGI("Master node ready - waiting for switch input");
 #elif NODE_ROLE == SLAVE
-    led_off();
 
     // Load PWM calibration from NVS
     uint16_t trim_off = nvm_read_u16(NVS_KEY_PWM_TRIM_OFF, NVS_DEFAULT_PWM_TRIM_OFF);
