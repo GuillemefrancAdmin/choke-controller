@@ -77,19 +77,19 @@ void loop()
     static unsigned long last_status = 0;
     ChokeState state = read_switch_state();
 
-    // Master: blink LED when ACK received from slave
-    unsigned long ack = g_last_heartbeat_ack_time;
-    if (ack > led_on_time) {
+    // Master: blink LED when TX to slave succeeds (indicates link is alive)
+    unsigned long tx_time = g_last_tx_success_time;
+    if (tx_time > led_on_time) {
         digitalWrite(HEARTBEAT_LED_PIN, HIGH);
-        led_on_time = ack;
+        led_on_time = tx_time;
     }
     if (led_on_time > 0 && millis() - led_on_time >= 500) {
         digitalWrite(HEARTBEAT_LED_PIN, LOW);
     }
 
     if (millis() - last_status >= 10000) {
-        ets_printf("[STAT] state=%d, ack_age=%lu\n", state,
-                   g_last_heartbeat_ack_time ? (millis() - g_last_heartbeat_ack_time) : 0);
+        ets_printf("[STAT] state=%d, last_tx=%lums ago\n", state,
+                   g_last_tx_success_time ? (millis() - g_last_tx_success_time) : 0);
         last_status = millis();
     }
 
@@ -102,18 +102,19 @@ void loop()
         last_heartbeat = millis();
     }
 #elif NODE_ROLE == SLAVE
-    static unsigned long last_ack = 0;
     static unsigned long led_on_time = 0;
     static unsigned long last_status = 0;
 
     failsafe_check();
     failsafe_update_led();
 
-    if (millis() - last_ack >= 1000) {
+    // Blink LED on packet reception (once per second, even with 10Hz packets)
+    static unsigned long last_rx_blink = 0;
+    if (g_new_packet_received && millis() - last_rx_blink >= 500) {
         digitalWrite(HEARTBEAT_LED_PIN, HIGH);
         led_on_time = millis();
-        esp_now_send_heartbeat_ack();
-        last_ack = millis();
+        last_rx_blink = millis();
+        g_new_packet_received = false;
     }
     if (led_on_time > 0 && millis() - led_on_time >= 500) {
         digitalWrite(HEARTBEAT_LED_PIN, LOW);
@@ -125,6 +126,6 @@ void loop()
         last_status = millis();
     }
 
-    delay(1);
+    delay(10);
 #endif
 }

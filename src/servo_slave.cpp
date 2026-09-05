@@ -57,8 +57,7 @@ void set_servo_position(ChokeState state)
 
     if (state == current_servo_position && state == target_servo_position)
     {
-        LOGD("Servo already at %s - no change",
-             (state == CHOKE_ON) ? "90°" : "0°");
+        // No change needed - skip silently (called 50x/sec by RX)
         return;
     }
 
@@ -93,10 +92,8 @@ void set_servo_position(ChokeState state)
 void servo_update_from_packet(ChokeState state)
 {
     if (state > STANDBY) {
-        LOGW("Invalid state from packet: %d - ignored", state);
         return;
     }
-    LOGI("Servo update from RF: state=%d", state);
     set_servo_position(state);
 }
 

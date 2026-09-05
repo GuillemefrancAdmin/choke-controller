@@ -65,7 +65,7 @@
 // ESP-NOW Communication Config
 // ==========================================================================
 #define ESPNOW_CHANNEL        1   // Fixed channel 1 (2.412 GHz)
-#define ESPNOW_HEARTBEAT_MS   20  // 50 Hz heartbeat interval
+#define ESPNOW_HEARTBEAT_MS   100  // 10 Hz heartbeat interval (reduced from 50Hz)
 #define ESPNOW_RETRANSMIT_MS  5   // 5ms between retransmits on state change
 #define ESPNOW_RETRANSMIT_CNT 3   // 3 extra retransmits (4 total burst)
 

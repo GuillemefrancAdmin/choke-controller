@@ -71,7 +71,14 @@ ChokeState read_switch_state(void)
     bool g4 = debounce_sample_gpio(GPIO_STANDBY);
     int cnt = (g2?1:0) + (g3?1:0) + (g4?1:0);
 
-    if (cnt == 0) { LOGW("All HIGH - default CHOKE_OFF"); return CHOKE_OFF; }
+    if (cnt == 0) {
+        static unsigned long last_warn = 0;
+        if (millis() - last_warn >= 5000) {
+            LOGW("All HIGH - no switch (default CHOKE_OFF)");
+            last_warn = millis();
+        }
+        return CHOKE_OFF;
+    }
     if (cnt == 1) { if (g2) return CHOKE_ON; if (g3) return CHOKE_OFF; return STANDBY; }
     return apply_priority_arbitration();
 }

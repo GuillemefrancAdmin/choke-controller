@@ -12,6 +12,7 @@
 #include <Arduino.h>
 #include <esp_now.h>
 #include <WiFi.h>
+#include "esp_wifi.h"
 
 #if NODE_ROLE == MASTER
 #include "gpio_master.h"
@@ -30,8 +31,9 @@ uint8_t g_slave_mac[6]  = {0x7C, 0x2C, 0x67, 0xD2, 0xEA, 0xD4};
 
 static uint32_t s_message_counter = 0;
 
-// Master heartbeat tracking (time of last ACK from slave)
+// Master heartbeat tracking
 volatile unsigned long g_last_heartbeat_ack_time = 0;
+volatile unsigned long g_last_tx_success_time = 0;
 
 // ==========================================================================
 // Peer MAC selection
@@ -51,9 +53,7 @@ static uint8_t* get_peer_mac(void)
 static void on_send_callback(const uint8_t* mac_addr, esp_now_send_status_t status)
 {
     if (status == ESP_NOW_SEND_SUCCESS) {
-        LOGD("ESP-NOW TX success to " MACSTR, MAC2STR(mac_addr));
-    } else {
-        LOGW("ESP-NOW TX fail to " MACSTR, MAC2STR(mac_addr));
+        g_last_tx_success_time = millis();
     }
 }
 
@@ -88,24 +88,11 @@ static void on_receive_callback(const uint8_t* mac, const uint8_t* data, int len
     memcpy(&g_last_received_packet, pkt, sizeof(ControlPacket));
     g_new_packet_received = true;
 
-    // Sequence tracking
+    // Sequence tracking (no logging in ISR context - just track)
     static uint32_t last_msg_id = 0;
     static bool first_packet = true;
-    if (!first_packet) {
-        uint32_t expected = (last_msg_id == 0xFFFFFFFF) ? 0 : last_msg_id + 1;
-        if (pkt->message_id != expected) {
-            uint32_t lost = (pkt->message_id > expected)
-                ? (pkt->message_id - expected)
-                : (0xFFFFFFFF - expected + pkt->message_id + 1);
-            LOGW("Packet loss: %lu packets lost (msg %lu -> %lu)",
-                 lost, last_msg_id, pkt->message_id);
-        }
-    }
     first_packet = false;
     last_msg_id = pkt->message_id;
-
-    LOGD("ESP-NOW RX: state=%d msg=%lu uptime=%lu",
-         pkt->state, pkt->message_id, pkt->uptime_ms);
 
     // Master: track heartbeat ACK from slave, mark connected
 #if NODE_ROLE == MASTER
@@ -132,7 +119,7 @@ void esp_now_init_comms(void)
 
     // Set WiFi to STA mode
     WiFi.mode(WIFI_STA);
-    WiFi.setSleep(false);  // Modem sleep disabled for low latency
+    WiFi.setSleep(false);  // Disable modem sleep for reliable TX/RX
 
     // Initialize ESP-NOW
     if (esp_now_init() != ESP_OK) {
@@ -141,11 +128,14 @@ void esp_now_init_comms(void)
     }
     LOGI("ESP-NOW initialized. MAC: %s", WiFi.macAddress().c_str());
 
+    // Force both boards to same channel
+    esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+
     // Register callbacks
     esp_now_register_send_cb(on_send_callback);
     esp_now_register_recv_cb(on_receive_callback);
 
-    // Add peer
+    // Add peer on STA interface
     esp_now_peer_info_t peer = {};
     memcpy(peer.peer_addr, get_peer_mac(), 6);
     peer.channel = ESPNOW_CHANNEL;

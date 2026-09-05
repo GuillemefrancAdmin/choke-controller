@@ -39,5 +39,6 @@ extern volatile bool g_new_packet_received;
 extern uint8_t g_master_mac[6];
 extern uint8_t g_slave_mac[6];
 extern volatile unsigned long g_last_heartbeat_ack_time;
+extern volatile unsigned long g_last_tx_success_time;
 
 #endif // ESPNOW_COMMS_H
