@@ -20,6 +20,10 @@
 #include "failsafe.h"
 #endif
 
+// Built-in NeoPixel LED helper (ESP32-C3 SuperMini - WS2812 on GPIO 8)
+static inline void led_on()   { neopixelWrite(RGB_BUILTIN, 64, 64, 64); }
+static inline void led_off()  { neopixelWrite(RGB_BUILTIN, 0, 0, 0); }
+
 void setup()
 {
     init_debug_serial();
@@ -37,13 +41,11 @@ void setup()
 // Init LEDs on both roles (NeoPixel built-in LED)
 #if NODE_ROLE == MASTER
     gpio_init_master();
-    pinMode(LED_BUILTIN, OUTPUT);
-    digitalWrite(LED_BUILTIN, LOW);
+    led_off();
     esp_now_init_comms();
     LOGI("Master node ready - waiting for switch input");
 #elif NODE_ROLE == SLAVE
-    pinMode(LED_BUILTIN, OUTPUT);
-    digitalWrite(LED_BUILTIN, LOW);
+    led_off();
 
     // Load PWM calibration from NVS
     uint16_t trim_off = nvm_read_u16(NVS_KEY_PWM_TRIM_OFF, NVS_DEFAULT_PWM_TRIM_OFF);
@@ -69,11 +71,11 @@ void loop()
     // Master: blink LED for 500ms when heartbeat ACK received from slave
     unsigned long ack_time = g_last_heartbeat_ack_time;
     if (ack_time > led_on_time) {
-        digitalWrite(LED_BUILTIN, HIGH);
+        led_on();
         led_on_time = ack_time;
     }
     if (led_on_time > 0 && millis() - led_on_time >= HEARTBEAT_BLINK_MS) {
-        digitalWrite(LED_BUILTIN, LOW);
+        led_off();
     }
 
     // Periodic status log every 10 seconds
@@ -112,14 +114,14 @@ void loop()
     // Slave: send heartbeat ACK every 1s and blink LED for 500ms
     if (millis() - last_ack_time >= 1000) {
         LOGD("Sending heartbeat ACK to master");
-        digitalWrite(LED_BUILTIN, HIGH);
+        led_on();
         led_on_time = millis();
         esp_now_send_heartbeat_ack();
         last_ack_time = millis();
     }
     // Turn off LED after 500ms blink
     if (led_on_time > 0 && millis() - led_on_time >= HEARTBEAT_BLINK_MS) {
-        digitalWrite(LED_BUILTIN, LOW);
+        led_off();
         led_on_time = 0;
     }
 
