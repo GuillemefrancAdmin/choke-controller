@@ -107,13 +107,17 @@ static void on_receive_callback(const uint8_t* mac, const uint8_t* data, int len
     LOGD("ESP-NOW RX: state=%d msg=%lu uptime=%lu",
          pkt->state, pkt->message_id, pkt->uptime_ms);
 
-    // Master: track heartbeat ACK from slave
+    // Master: track heartbeat ACK from slave, mark connected
 #if NODE_ROLE == MASTER
+    extern volatile bool g_esp_now_connected;
+    g_esp_now_connected = true;
     g_last_heartbeat_ack_time = millis();
 #endif
 
-    // Slave: update servo and reset failsafe
+    // Slave: update servo, reset failsafe, mark connected
 #if NODE_ROLE == SLAVE
+    extern volatile bool g_esp_now_connected;
+    g_esp_now_connected = true;
     servo_update_from_packet((ChokeState)pkt->state);
     failsafe_reset();
 #endif

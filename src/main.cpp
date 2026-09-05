@@ -22,6 +22,9 @@
 
 #define HEARTBEAT_LED_PIN  8   // Built-in LED on ESP32-C3 SuperMini
 
+// ESP-NOW connection status (set true when link is established)
+volatile bool g_esp_now_connected = false;
+
 void setup()
 {
     init_debug_serial();
@@ -32,21 +35,14 @@ void setup()
     pinMode(HEARTBEAT_LED_PIN, OUTPUT);
     digitalWrite(HEARTBEAT_LED_PIN, LOW);
 
-    // Startup LED sequence: 3 long blinks to confirm boot
-    for (int i = 0; i < 3; i++) {
-        digitalWrite(HEARTBEAT_LED_PIN, HIGH);
-        delay(500);
-        digitalWrite(HEARTBEAT_LED_PIN, LOW);
-        delay(200);
-    }
-
     nvm_init();
     g_debug_level = LOG_LEVEL_DEBUG;
 
 #if NODE_ROLE == MASTER
     gpio_init_master();
     esp_now_init_comms();
-    LOGI("Master node ready - waiting for switch input");
+    // Master: don't set connected yet - wait for first ACK from slave
+    LOGI("Master node ready - waiting for slave ACK");
 #elif NODE_ROLE == SLAVE
     uint16_t trim_off = nvm_read_u16(NVS_KEY_PWM_TRIM_OFF, NVS_DEFAULT_PWM_TRIM_OFF);
     uint16_t trim_on  = nvm_read_u16(NVS_KEY_PWM_TRIM_ON, NVS_DEFAULT_PWM_TRIM_ON);
@@ -57,6 +53,27 @@ void setup()
     failsafe_init();
     LOGI("Slave node ready - waiting for RF commands");
 #endif
+
+    // Identification blinks: 3 (master) or 5 (slave) - repeat until ESP-NOW connected
+    // For slave, "connected" means first packet received from master
+    int boot_blinks = (NODE_ROLE == MASTER) ? 3 : 5;
+    LOGI("Waiting for ESP-NOW link...");
+    while (!g_esp_now_connected) {
+        for (int i = 0; i < boot_blinks; i++) {
+            digitalWrite(HEARTBEAT_LED_PIN, HIGH);
+            delay(500);
+            digitalWrite(HEARTBEAT_LED_PIN, LOW);
+            delay(500);
+            if (g_esp_now_connected) break;
+        }
+        delay(1000);  // 1s pause between cycles
+    }
+    LOGI("ESP-NOW link established!");
+
+    // One quick confirmation blink
+    digitalWrite(HEARTBEAT_LED_PIN, HIGH);
+    delay(100);
+    digitalWrite(HEARTBEAT_LED_PIN, LOW);
 }
 
 void loop()
