@@ -20,11 +20,7 @@
 #include "failsafe.h"
 #endif
 
-// Built-in LED detection
-#define HEARTBEAT_LED_PIN  2  // Try GPIO 2 first (common on some SuperMini)
-static inline void led_on()   { digitalWrite(HEARTBEAT_LED_PIN, HIGH); }
-static inline void led_off()  { digitalWrite(HEARTBEAT_LED_PIN, LOW); }
-static inline void led_init() { pinMode(HEARTBEAT_LED_PIN, OUTPUT); led_off(); }
+#define HEARTBEAT_LED_PIN  8   // Built-in LED on ESP32-C3 SuperMini
 
 void setup()
 {
@@ -33,42 +29,21 @@ void setup()
     LOGI("Choke Controller v%s", FIRMWARE_VERSION);
     LOGI("Node Role: %s", (NODE_ROLE == MASTER) ? "MASTER" : "SLAVE");
 
-    // === LED DETECTION TEST ===
-    // Try flashing known LED pins to see which one blinks
-    int led_pins[] = {8, 7, 10, 3, 1};
-    for (int i = 0; i < 5; i++) {
-        pinMode(led_pins[i], OUTPUT);
-        digitalWrite(led_pins[i], HIGH);
-        delay(200);
-        digitalWrite(led_pins[i], LOW);
-        delay(200);
-    }
-    // Also try RGB_BUILTIN (NeoPixel) path
-    neopixelWrite(RGB_BUILTIN, 64, 0, 0); delay(300);  // Red
-    neopixelWrite(RGB_BUILTIN, 0, 64, 0); delay(300);  // Green
-    neopixelWrite(RGB_BUILTIN, 0, 0, 0);               // Off
-    // ==========================
+    pinMode(HEARTBEAT_LED_PIN, OUTPUT);
+    digitalWrite(HEARTBEAT_LED_PIN, LOW);
 
     nvm_init();
+    g_debug_level = LOG_LEVEL_DEBUG;
 
-    // Apply NVS configuration (force DEBUG level for development)
-    g_debug_level = nvm_read_u8(NVS_KEY_DEBUG_LEVEL, NVS_DEFAULT_DEBUG_LEVEL);
-    g_debug_level = LOG_LEVEL_DEBUG;  // Force max verbosity during development
-    LOGI("Debug level: %d (forced DEBUG)", g_debug_level);
-
-// Init LEDs on both roles (NeoPixel built-in LED)
 #if NODE_ROLE == MASTER
     gpio_init_master();
     esp_now_init_comms();
     LOGI("Master node ready - waiting for switch input");
 #elif NODE_ROLE == SLAVE
-
-    // Load PWM calibration from NVS
     uint16_t trim_off = nvm_read_u16(NVS_KEY_PWM_TRIM_OFF, NVS_DEFAULT_PWM_TRIM_OFF);
     uint16_t trim_on  = nvm_read_u16(NVS_KEY_PWM_TRIM_ON, NVS_DEFAULT_PWM_TRIM_ON);
     servo_set_calibration((int16_t)(trim_off - PWM_PULSE_OFF),
                           (int16_t)(trim_on  - PWM_PULSE_ON));
-
     servo_init();
     esp_now_init_comms();
     failsafe_init();
@@ -87,11 +62,11 @@ void loop()
     // Master: blink LED for 500ms when heartbeat ACK received from slave
     unsigned long ack_time = g_last_heartbeat_ack_time;
     if (ack_time > led_on_time) {
-        led_on();
+        digitalWrite(HEARTBEAT_LED_PIN, HIGH);
         led_on_time = ack_time;
     }
-    if (led_on_time > 0 && millis() - led_on_time >= HEARTBEAT_BLINK_MS) {
-        led_off();
+    if (led_on_time > 0 && millis() - led_on_time >= 500) {
+        digitalWrite(HEARTBEAT_LED_PIN, LOW);
     }
 
     // Periodic status log every 10 seconds
@@ -130,14 +105,14 @@ void loop()
     // Slave: send heartbeat ACK every 1s and blink LED for 500ms
     if (millis() - last_ack_time >= 1000) {
         LOGD("Sending heartbeat ACK to master");
-        led_on();
+        digitalWrite(HEARTBEAT_LED_PIN, HIGH);
         led_on_time = millis();
         esp_now_send_heartbeat_ack();
         last_ack_time = millis();
     }
     // Turn off LED after 500ms blink
-    if (led_on_time > 0 && millis() - led_on_time >= HEARTBEAT_BLINK_MS) {
-        led_off();
+    if (led_on_time > 0 && millis() - led_on_time >= 500) {
+        digitalWrite(HEARTBEAT_LED_PIN, LOW);
         led_on_time = 0;
     }
 
