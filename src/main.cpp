@@ -3,13 +3,12 @@
  * @brief Wireless Choke Controller - Entry Point
  *
  * Compile-time NODE_ROLE branching (MASTER or SLAVE).
- * Master: reads 3-position SP3T switch via GPIO and transmits over ESP-NOW.
- * Slave: receives ESP-NOW commands and drives SG90 servo via PWM.
  */
 
 #include "config.h"
 #include "debug.h"
 #include "config_nvm.h"
+#include "esp_rom_sys.h"
 
 #if NODE_ROLE == MASTER
 #include "gpio_master.h"
@@ -20,17 +19,15 @@
 #include "failsafe.h"
 #endif
 
-#define HEARTBEAT_LED_PIN  8   // Built-in LED on ESP32-C3 SuperMini
+#define HEARTBEAT_LED_PIN  8
 
-// ESP-NOW connection status (set true when link is established)
 volatile bool g_esp_now_connected = false;
 
 void setup()
 {
     init_debug_serial();
-
-    LOGI("Choke Controller v%s", FIRMWARE_VERSION);
-    LOGI("Node Role: %s", (NODE_ROLE == MASTER) ? "MASTER" : "SLAVE");
+    ets_printf("\n[BOOT] Choke Controller v%s\n", FIRMWARE_VERSION);
+    ets_printf("[BOOT] Node Role: %s\n", (NODE_ROLE == MASTER) ? "MASTER" : "SLAVE");
 
     pinMode(HEARTBEAT_LED_PIN, OUTPUT);
     digitalWrite(HEARTBEAT_LED_PIN, LOW);
@@ -41,36 +38,32 @@ void setup()
 #if NODE_ROLE == MASTER
     gpio_init_master();
     esp_now_init_comms();
-    // Master: don't set connected yet - wait for first ACK from slave
-    LOGI("Master node ready - waiting for slave ACK");
+    ets_printf("[BOOT] Master ready immediately (transmitter)\n");
+    g_esp_now_connected = true;  // Master is the sender, no waiting
 #elif NODE_ROLE == SLAVE
-    uint16_t trim_off = nvm_read_u16(NVS_KEY_PWM_TRIM_OFF, NVS_DEFAULT_PWM_TRIM_OFF);
-    uint16_t trim_on  = nvm_read_u16(NVS_KEY_PWM_TRIM_ON, NVS_DEFAULT_PWM_TRIM_ON);
-    servo_set_calibration((int16_t)(trim_off - PWM_PULSE_OFF),
-                          (int16_t)(trim_on  - PWM_PULSE_ON));
     servo_init();
     esp_now_init_comms();
     failsafe_init();
-    LOGI("Slave node ready - waiting for RF commands");
-#endif
+    ets_printf("[BOOT] Slave waiting for first RF packet...\n");
 
-    // Identification blinks: 3 (master) or 5 (slave) - repeat until ESP-NOW connected
-    // For slave, "connected" means first packet received from master
-    int boot_blinks = (NODE_ROLE == MASTER) ? 3 : 5;
-    LOGI("Waiting for ESP-NOW link...");
+    // Slave identification blinks: 5 blinks, repeat until first packet from master
     while (!g_esp_now_connected) {
-        for (int i = 0; i < boot_blinks; i++) {
+        for (int i = 0; i < 5; i++) {
             digitalWrite(HEARTBEAT_LED_PIN, HIGH);
             delay(500);
             digitalWrite(HEARTBEAT_LED_PIN, LOW);
             delay(500);
             if (g_esp_now_connected) break;
         }
-        delay(1000);  // 1s pause between cycles
+        if (!g_esp_now_connected) {
+            delay(1000);
+            ets_printf("[BOOT] Still waiting for master...\n");
+        }
     }
-    LOGI("ESP-NOW link established!");
+    ets_printf("[BOOT] ESP-NOW link established!\n");
+#endif
 
-    // One quick confirmation blink
+    // Quick confirmation blink
     digitalWrite(HEARTBEAT_LED_PIN, HIGH);
     delay(100);
     digitalWrite(HEARTBEAT_LED_PIN, LOW);
@@ -81,74 +74,55 @@ void loop()
 #if NODE_ROLE == MASTER
     static unsigned long last_heartbeat = 0;
     static unsigned long led_on_time = 0;
-    static unsigned long last_status_log = 0;
-    ChokeState current_state = read_switch_state();
+    static unsigned long last_status = 0;
+    ChokeState state = read_switch_state();
 
-    // Master: blink LED for 500ms when heartbeat ACK received from slave
-    unsigned long ack_time = g_last_heartbeat_ack_time;
-    if (ack_time > led_on_time) {
+    // Master: blink LED when ACK received from slave
+    unsigned long ack = g_last_heartbeat_ack_time;
+    if (ack > led_on_time) {
         digitalWrite(HEARTBEAT_LED_PIN, HIGH);
-        led_on_time = ack_time;
+        led_on_time = ack;
     }
     if (led_on_time > 0 && millis() - led_on_time >= 500) {
         digitalWrite(HEARTBEAT_LED_PIN, LOW);
     }
 
-    // Periodic status log every 10 seconds
-    if (millis() - last_status_log >= 10000) {
-        unsigned long time_since_ack = (g_last_heartbeat_ack_time > 0) ? (millis() - g_last_heartbeat_ack_time) : 0;
-        LOGI("Status: state=%d, switch=%s, last_ack=%lums ago, msg_id=%lu",
-             current_state,
-             (current_state == CHOKE_ON) ? "ON" :
-             (current_state == CHOKE_OFF) ? "OFF" : "STANDBY",
-             time_since_ack,
-             g_last_received_packet.message_id);
-        last_status_log = millis();
+    if (millis() - last_status >= 10000) {
+        ets_printf("[STAT] state=%d, ack_age=%lu\n", state,
+                   g_last_heartbeat_ack_time ? (millis() - g_last_heartbeat_ack_time) : 0);
+        last_status = millis();
     }
 
-    if (state_has_changed(current_state))
-    {
-        LOGI("Switch changed to %s - sending burst",
-             (current_state == CHOKE_ON) ? "ON" :
-             (current_state == CHOKE_OFF) ? "OFF" : "STANDBY");
-        esp_now_send_burst(current_state);
+    if (state_has_changed(state)) {
+        ets_printf("[EVENT] Switch -> %d\n", state);
+        esp_now_send_burst(state);
         last_heartbeat = millis();
-    }
-    else if (millis() - last_heartbeat >= ESPNOW_HEARTBEAT_MS)
-    {
-        esp_now_send_state(current_state);
+    } else if (millis() - last_heartbeat >= ESPNOW_HEARTBEAT_MS) {
+        esp_now_send_state(state);
         last_heartbeat = millis();
     }
 #elif NODE_ROLE == SLAVE
-    static unsigned long last_ack_time = 0;
+    static unsigned long last_ack = 0;
     static unsigned long led_on_time = 0;
-    static unsigned long last_status_log = 0;
+    static unsigned long last_status = 0;
 
     failsafe_check();
     failsafe_update_led();
 
-    // Slave: send heartbeat ACK every 1s and blink LED for 500ms
-    if (millis() - last_ack_time >= 1000) {
-        LOGD("Sending heartbeat ACK to master");
+    if (millis() - last_ack >= 1000) {
         digitalWrite(HEARTBEAT_LED_PIN, HIGH);
         led_on_time = millis();
         esp_now_send_heartbeat_ack();
-        last_ack_time = millis();
+        last_ack = millis();
     }
-    // Turn off LED after 500ms blink
     if (led_on_time > 0 && millis() - led_on_time >= 500) {
         digitalWrite(HEARTBEAT_LED_PIN, LOW);
         led_on_time = 0;
     }
 
-    // Periodic status log every 10 seconds
-    if (millis() - last_status_log >= 10000) {
-        LOGI("Status: servo=%s, failsafe=%s, last_pkt_msg=%lu, uptime=%lums",
-             (current_servo_position == CHOKE_ON) ? "90°" : "0°",
-             failsafe_active ? "ACTIVE" : "ok",
-             g_last_received_packet.message_id,
-             millis());
-        last_status_log = millis();
+    if (millis() - last_status >= 10000) {
+        ets_printf("[STAT] servo=%d, failsafe=%d\n", current_servo_position, failsafe_active);
+        last_status = millis();
     }
 
     delay(1);

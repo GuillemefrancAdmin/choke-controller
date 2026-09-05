@@ -3,16 +3,15 @@
  * @brief Debug logging infrastructure for Choke Controller
  *
  * Provides LOGE, LOGW, LOGI, LOGD macros.
- * Uses esp_rom_printf for USB-Serial-JTAG output on ESP32-C3.
+ * Uses ets_printf for USB-Serial-JTAG output on ESP32-C3.
  */
 
 #ifndef DEBUG_H
 #define DEBUG_H
 
 #include <Arduino.h>
-#include "rom/ets_sys.h"
+#include "esp_rom_sys.h"
 
-// Log level definitions
 #define LOG_LEVEL_OFF   0
 #define LOG_LEVEL_ERROR 1
 #define LOG_LEVEL_WARN  2
@@ -25,10 +24,7 @@
 
 extern uint8_t g_debug_level;
 
-static inline void init_debug_serial()
-{
-    esp_rom_printf("\n\n");
-}
+static inline void init_debug_serial() {}
 
 static inline bool log_level_enabled(uint8_t level)
 {
@@ -36,43 +32,31 @@ static inline bool log_level_enabled(uint8_t level)
 }
 
 #define LOGE(fmt, ...)                                         \
-    do                                                         \
-    {                                                          \
+    do {                                                       \
         if (log_level_enabled(LOG_LEVEL_ERROR))                \
-        {                                                      \
-            esp_rom_printf("[%lu] [ERROR] " fmt "\r\n",        \
-                           millis(), ##__VA_ARGS__);           \
-        }                                                      \
+            ets_printf("[%lu] [ERROR] " fmt "\n",             \
+                       millis(), ##__VA_ARGS__);               \
     } while (0)
 
 #define LOGW(fmt, ...)                                         \
-    do                                                         \
-    {                                                          \
+    do {                                                       \
         if (log_level_enabled(LOG_LEVEL_WARN))                 \
-        {                                                      \
-            esp_rom_printf("[%lu] [WARN] " fmt "\r\n",         \
-                           millis(), ##__VA_ARGS__);           \
-        }                                                      \
+            ets_printf("[%lu] [WARN] " fmt "\n",              \
+                       millis(), ##__VA_ARGS__);               \
     } while (0)
 
 #define LOGI(fmt, ...)                                         \
-    do                                                         \
-    {                                                          \
+    do {                                                       \
         if (log_level_enabled(LOG_LEVEL_INFO))                 \
-        {                                                      \
-            esp_rom_printf("[%lu] [INFO] " fmt "\r\n",         \
-                           millis(), ##__VA_ARGS__);           \
-        }                                                      \
+            ets_printf("[%lu] [INFO] " fmt "\n",              \
+                       millis(), ##__VA_ARGS__);               \
     } while (0)
 
 #define LOGD(fmt, ...)                                         \
-    do                                                         \
-    {                                                          \
+    do {                                                       \
         if (log_level_enabled(LOG_LEVEL_DEBUG))                \
-        {                                                      \
-            esp_rom_printf("[%lu] [DEBUG] " fmt "\r\n",        \
-                           millis(), ##__VA_ARGS__);           \
-        }                                                      \
+            ets_printf("[%lu] [DEBUG] " fmt "\n",             \
+                       millis(), ##__VA_ARGS__);               \
     } while (0)
 
 #endif // DEBUG_H
