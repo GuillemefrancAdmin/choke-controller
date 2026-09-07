@@ -103,16 +103,19 @@ void failsafe_check(void)
 // ==========================================================================
 void failsafe_update_led(void)
 {
-#if FAILSAFE_LED_GPIO
+#if ERROR_LED_GPIO
     uint32_t now = millis();
-    uint32_t interval = failsafe_active
-        ? (1000 / FAILSAFE_LED_FAILSAFE_HZ)   // 200ms (5Hz)
-        : (1000 / FAILSAFE_LED_NORMAL_HZ);    // 1000ms (1Hz)
-
-    if (now - led_last_toggle >= interval) {
-        led_state = !led_state;
-        digitalWrite(FAILSAFE_LED_GPIO, led_state ? HIGH : LOW);
-        led_last_toggle = now;
+    // OFF during normal operation, blink during failsafe
+    if (failsafe_active) {
+        uint32_t interval = (1000 / ERROR_LED_FAILSAFE_HZ);
+        if (now - led_last_toggle >= interval) {
+            led_state = !led_state;
+            digitalWrite(ERROR_LED_GPIO, led_state ? HIGH : LOW);
+            led_last_toggle = now;
+        }
+    } else {
+        digitalWrite(ERROR_LED_GPIO, LOW);
+        led_state = false;
     }
 #endif
 }

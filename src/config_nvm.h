@@ -28,8 +28,8 @@
 
 // Default values
 #define NVS_DEFAULT_NODE_ROLE           2    // SLAVE
-#define NVS_DEFAULT_PWM_TRIM_OFF        1000 // µs
-#define NVS_DEFAULT_PWM_TRIM_ON         1500 // µs
+#define NVS_DEFAULT_PWM_TRIM_OFF        0    // µs trim adjustment (0 = no adjustment)
+#define NVS_DEFAULT_PWM_TRIM_ON         0    // µs trim adjustment (0 = no adjustment)
 #define NVS_DEFAULT_FAILSAFE_TIMEOUT_MS 2000 // ms
 #define NVS_DEFAULT_DEBUG_LEVEL         4    // DEBUG (max verbosity for development)
 

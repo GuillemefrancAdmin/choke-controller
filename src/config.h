@@ -4,6 +4,7 @@
  *
  * Defines FIRMWARE_VERSION, NODE_ROLE, pin mappings, and default NVS values.
  * NODE_ROLE is set via PlatformIO build flags (-D NODE_ROLE=MASTER/-D NODE_ROLE=SLAVE).
+ * Target: ESP32-D0WD-V3 DevKit (board = esp32dev)
  */
 
 #ifndef CONFIG_H
@@ -24,53 +25,74 @@
 #error "NODE_ROLE must be defined. Use -D NODE_ROLE=MASTER or -D NODE_ROLE=SLAVE"
 #endif
 
-// Built-in LED on ESP32-C3 SuperMini varies by revision (GPIO 8, 2, or NeoPixel).
-// External slave failsafe LED:
-#define FAILSAFE_LED_GPIO   6   // Slave failsafe LED (optional, needs external LED)
+// ==========================================================================
+// Shared LED Pin Assignments (Both boards)
+// ==========================================================================
+// Status LED (GPIO 13 🟢): blink during init/connecting, steady ON when link established
+#define STATUS_LED_GPIO         13
+#define LINK_LOST_TIMEOUT_MS    5000  // 5s without ACK/link = lost → back to blink
 
+// Choke status LED: ON when switch/servo = CHOKE_ON
+#if NODE_ROLE == MASTER
+#define CHOKE_STATUS_LED_GPIO   14  // 🔵 Blue
+#elif NODE_ROLE == SLAVE
+#define CHOKE_STATUS_LED_GPIO   14  // 🔵 Blue
+#endif
 
+// Error LED (GPIO 21 🔴): OFF during normal operation, slow blink on fault
+#define ERROR_LED_GPIO          21
+
+// Comms activity LED (GPIO 16 🟡): toggles on each TX/RX event
+#define COMMS_LED_GPIO          16
+
+// Direction indicator LEDs (for linear actuator)
+#define ACTUATOR_UP_LED_GPIO    17    // ON when actuator moving UP
+#define ACTUATOR_DOWN_LED_GPIO  18    // ON when actuator moving DOWN
 
 // ==========================================================================
-// Master Node - GPIO Pin Mappings
+// Master Node - Switch Inputs
 // ==========================================================================
 #if NODE_ROLE == MASTER
-#define GPIO_CHOKE_ON     2   // SP3T Throw 1: CHOKE_ON  (internal pull-up)
-#define GPIO_CHOKE_OFF    3   // SP3T Throw 2: CHOKE_OFF (internal pull-up)
-#define GPIO_STANDBY      4   // SP3T Throw 3: STANDBY   (internal pull-up)
+// Choke on/off switch (to GND, internal pull-up)
+#define GPIO_SWITCH_IN          2   // LOW=ON, HIGH=OFF
 
-// Priority order: GPIO 2 > GPIO 3 > GPIO 4 (lower number = higher priority)
-#define GPIO_PRIORITY_1   GPIO_CHOKE_ON
-#define GPIO_PRIORITY_2   GPIO_CHOKE_OFF
-#define GPIO_PRIORITY_3   GPIO_STANDBY
+// Actuator 3-position switch: On-Off-On (UP, STOP, DOWN)
+// Common to GND, internal pull-ups. STOP = both pins HIGH.
+#define GPIO_ACTUATOR_UP        4   // LOW when switch thrown UP
+#define GPIO_ACTUATOR_DOWN     19   // LOW when switch thrown DOWN
 #endif
 
 // ==========================================================================
-// Slave Node - Servo PWM Config
+// Slave Node - Servo PWM + Actuator Relay Outputs
 // ==========================================================================
 #if NODE_ROLE == SLAVE
-#define PWM_PIN           5   // SG90 servo signal line
-#define PWM_FREQUENCY     50  // Hz (20ms period for standard RC servo)
-#define PWM_RESOLUTION    10  // bits (0-1023, 20us granularity)
+#define SERVO_PWM_PIN           25  // SG90 signal line via LEDC PWM
+#define PWM_FREQUENCY           50  // Hz (20ms period for standard RC servo)
+#define PWM_RESOLUTION          10  // bits (0-1023, 20us granularity)
 
 // Default PWM pulse widths (in microseconds)
-#define PWM_PULSE_OFF     1000  // us - 0° position
-#define PWM_PULSE_ON      1500  // us - 90° position
+#define PWM_PULSE_OFF           1000  // us - 0° position
+#define PWM_PULSE_ON            1500  // us - 90° position
 
 // Calculated duty cycles: duty = (pulse_us / 20000) * 1023
-#define PWM_DUTY_OFF      51    // (1000/20000)*1023 ≈ 51.15 → 51
-#define PWM_DUTY_ON       77    // (1500/20000)*1023 ≈ 76.73 → 77
+#define PWM_DUTY_OFF            51    // (1000/20000)*1023 ≈ 51.15 → 51
+#define PWM_DUTY_ON             77    // (1500/20000)*1023 ≈ 76.73 → 77
+
+// Actuator relay outputs (drive external relays via transistor or relay module)
+#define ACTUATOR_RELAY_UP       4    // HIGH = activate UP relay
+#define ACTUATOR_RELAY_DOWN     5    // HIGH = activate DOWN relay
 #endif
 
 // ==========================================================================
 // ESP-NOW Communication Config
 // ==========================================================================
-#define ESPNOW_CHANNEL        1   // Fixed channel 1 (2.412 GHz)
-#define ESPNOW_HEARTBEAT_MS   100  // 10 Hz heartbeat interval (reduced from 50Hz)
-#define ESPNOW_RETRANSMIT_MS  5   // 5ms between retransmits on state change
-#define ESPNOW_RETRANSMIT_CNT 3   // 3 extra retransmits (4 total burst)
+#define ESPNOW_CHANNEL           1   // Fixed channel 1 (2.412 GHz)
+#define ESPNOW_HEARTBEAT_MS     100  // 10 Hz heartbeat interval
+#define ESPNOW_RETRANSMIT_MS     5   // 5ms between retransmits on state change
+#define ESPNOW_RETRANSMIT_CNT    3   // 3 extra retransmits (4 total burst)
 
 // ==========================================================================
-// Failsafe Config
+// Failsafe Config (Slave)
 // ==========================================================================
 #define FAILSAFE_TIMEOUT_MS 2000  // 2-second loss-of-signal timeout
 

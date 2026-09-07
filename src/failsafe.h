@@ -14,8 +14,8 @@
 #include <stdbool.h>
 
 #define FAILSAFE_TIMEOUT_MS  2000   // 2-second LOS timeout
-#define FAILSAFE_LED_NORMAL_HZ  1   // 1Hz slow blink during normal op
-#define FAILSAFE_LED_FAILSAFE_HZ 5  // 5Hz fast blink during failsafe
+#define ERROR_LED_NORMAL_HZ  0      // OFF during normal operation
+#define ERROR_LED_FAILSAFE_HZ 2     // 500ms blink (2Hz) during failsafe
 
 void failsafe_init(void);
 void failsafe_reset(void);

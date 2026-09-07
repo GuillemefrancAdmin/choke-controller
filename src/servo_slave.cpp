@@ -38,10 +38,10 @@ static const uint8_t LEDC_TIMER   = 0;
 
 void servo_init(void)
 {
-    LOGI("Initializing servo PWM on GPIO %d (50Hz, 10-bit)", PWM_PIN);
+    LOGI("Initializing servo PWM on GPIO %d (50Hz, 10-bit)", SERVO_PWM_PIN);
 
     ledcSetup(LEDC_CHANNEL, PWM_FREQUENCY, PWM_RESOLUTION);
-    ledcAttachPin(PWM_PIN, LEDC_CHANNEL);
+    ledcAttachPin(SERVO_PWM_PIN, LEDC_CHANNEL);
 
     // Start at CHOKE_OFF (safe position)
     ledcWrite(LEDC_CHANNEL, PWM_DUTY_OFF);
@@ -113,6 +113,42 @@ void servo_set_calibration(int16_t trim_off, int16_t trim_on)
     LOGI("PWM calibration updated: off=%dµs, on=%dµs", trim_off, trim_on);
 }
 
+// ==========================================================================
+// Actuator Relay Control
+// ==========================================================================
+void actuator_init(void)
+{
+    pinMode(ACTUATOR_RELAY_UP, OUTPUT);
+    pinMode(ACTUATOR_RELAY_DOWN, OUTPUT);
+    digitalWrite(ACTUATOR_RELAY_UP, LOW);
+    digitalWrite(ACTUATOR_RELAY_DOWN, LOW);
+    LOGI("Actuator relays initialized on GPIO %d (UP), GPIO %d (DOWN)",
+         ACTUATOR_RELAY_UP, ACTUATOR_RELAY_DOWN);
+}
+
+void actuator_set_state(ActuatorState state)
+{
+    switch (state) {
+        case ACTUATOR_UP:
+            digitalWrite(ACTUATOR_RELAY_UP, HIGH);
+            digitalWrite(ACTUATOR_RELAY_DOWN, LOW);
+            break;
+        case ACTUATOR_DOWN:
+            digitalWrite(ACTUATOR_RELAY_UP, LOW);
+            digitalWrite(ACTUATOR_RELAY_DOWN, HIGH);
+            break;
+        case ACTUATOR_STOP:
+        default:
+            digitalWrite(ACTUATOR_RELAY_UP, LOW);
+            digitalWrite(ACTUATOR_RELAY_DOWN, LOW);
+            break;
+    }
+    LOGI("Actuator: %s (relays UP=%d, DOWN=%d)",
+         (state == ACTUATOR_UP) ? "UP" :
+         (state == ACTUATOR_DOWN) ? "DOWN" : "STOP",
+         digitalRead(ACTUATOR_RELAY_UP), digitalRead(ACTUATOR_RELAY_DOWN));
+}
+
 #else
 // Stubs for master build
 void servo_init(void) {}
@@ -120,4 +156,6 @@ void set_servo_position(ChokeState) {}
 void servo_update_from_packet(ChokeState) {}
 void servo_apply_pwm_calibration(void) {}
 void servo_set_calibration(int16_t, int16_t) {}
+void actuator_init(void) {}
+void actuator_set_state(ActuatorState) {}
 #endif

@@ -14,14 +14,18 @@
 #include <stdbool.h>
 #include "gpio_master.h"
 
-// PWM constants
-#define PWM_FREQUENCY   50   // Hz
-#define PWM_RESOLUTION  10   // bits (0-1023)
-#define PWM_PIN         5    // SG90 signal line
+// PWM constants (from config.h)
+//#define PWM_FREQUENCY   50   // Hz
+//#define PWM_RESOLUTION  10   // bits (0-1023)
+//#define PWM_PIN         5    // SG90 signal line
 
-// Default pulse widths (microseconds)
+// Default pulse widths (microseconds) - keep as fallback in case config.h differs
+#ifndef PWM_PULSE_OFF
 #define PWM_PULSE_OFF   1000  // 0°
+#endif
+#ifndef PWM_PULSE_ON
 #define PWM_PULSE_ON    1500  // 90°
+#endif
 
 // Calculated duty cycles
 #define PWM_DUTY_OFF    51    // (1000/20000)*1023
@@ -35,6 +39,10 @@ void set_servo_position(ChokeState state);
 void servo_update_from_packet(ChokeState state);
 void servo_apply_pwm_calibration(void);
 void servo_set_calibration(int16_t trim_off, int16_t trim_on);
+
+// Actuator relay control (for linear actuator via external relays)
+void actuator_init(void);
+void actuator_set_state(ActuatorState state);
 
 extern volatile ChokeState current_servo_position;
 

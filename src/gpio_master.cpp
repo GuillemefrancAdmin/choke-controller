@@ -13,29 +13,13 @@
 #if NODE_ROLE == MASTER
 
 static ChokeState last_transmitted_state = CHOKE_OFF;
+static ActuatorState last_transmitted_actuator = ACTUATOR_STOP;
 
-static const uint8_t gpio_pins[3] = {
-    GPIO_CHOKE_ON, GPIO_CHOKE_OFF, GPIO_STANDBY
-};
-static const ChokeState gpio_state_map[3] = {
-    CHOKE_ON, CHOKE_OFF, STANDBY
-};
-
-static ChokeState apply_priority_arbitration(void)
-{
-    for (int i = 0; i < 3; i++) {
-        if (digitalRead(gpio_pins[i]) == LOW) {
-            LOGW("Multi-pin LOW - priority: GPIO %d (%s)",
-                 gpio_pins[i],
-                 (gpio_state_map[i] == CHOKE_ON) ? "CHOKE_ON" :
-                 (gpio_state_map[i] == CHOKE_OFF) ? "CHOKE_OFF" : "STANDBY");
-            return gpio_state_map[i];
-        }
-    }
-    return CHOKE_OFF;
-}
-
-static bool debounce_sample_gpio(uint8_t gpio)
+// ==========================================================================
+// Generic debounce: sample a GPIO until stable LOW or max samples
+// Returns true if pin is stable LOW (switch closed to GND)
+// ==========================================================================
+static bool debounce_gpio(uint8_t gpio)
 {
     int stable = 0;
     for (int s = 0; s < DEBOUNCE_SAMPLES * 2; s++) {
@@ -53,56 +37,82 @@ static bool debounce_sample_gpio(uint8_t gpio)
 
 void gpio_init_master(void)
 {
-    LOGI("Initializing GPIO switch inputs...");
-    for (int i = 0; i < 3; i++) {
-        pinMode(gpio_pins[i], INPUT_PULLUP);
-        LOGD("GPIO %d configured as INPUT_PULLUP", gpio_pins[i]);
-    }
+    LOGI("Initializing switch inputs...");
+
+    // Choke switch
+    pinMode(GPIO_SWITCH_IN, INPUT_PULLUP);
+    LOGD("Choke switch GPIO %d configured as INPUT_PULLUP", GPIO_SWITCH_IN);
+
+    // Actuator switch (On-Off-On)
+    pinMode(GPIO_ACTUATOR_UP, INPUT_PULLUP);
+    pinMode(GPIO_ACTUATOR_DOWN, INPUT_PULLUP);
+    LOGD("Actuator switch GPIO %d (UP), GPIO %d (DOWN) configured as INPUT_PULLUP",
+         GPIO_ACTUATOR_UP, GPIO_ACTUATOR_DOWN);
+
     last_transmitted_state = read_switch_state();
-    LOGI("GPIO init done. Initial state: %s",
-         (last_transmitted_state == CHOKE_ON) ? "CHOKE_ON" :
-         (last_transmitted_state == CHOKE_OFF) ? "CHOKE_OFF" : "STANDBY");
+    last_transmitted_actuator = read_actuator_state();
+
+    LOGI("Switch init done. Initial choke: %s, actuator: %s",
+         (last_transmitted_state == CHOKE_ON) ? "CHOKE_ON" : "CHOKE_OFF",
+         (last_transmitted_actuator == ACTUATOR_STOP) ? "STOP" :
+         (last_transmitted_actuator == ACTUATOR_UP) ? "UP" : "DOWN");
 }
 
 ChokeState read_switch_state(void)
 {
-    bool g2 = debounce_sample_gpio(GPIO_CHOKE_ON);
-    bool g3 = debounce_sample_gpio(GPIO_CHOKE_OFF);
-    bool g4 = debounce_sample_gpio(GPIO_STANDBY);
-    int cnt = (g2?1:0) + (g3?1:0) + (g4?1:0);
-
-    if (cnt == 0) {
-        static unsigned long last_warn = 0;
-        if (millis() - last_warn >= 5000) {
-            LOGW("All HIGH - no switch (default CHOKE_OFF)");
-            last_warn = millis();
-        }
-        return CHOKE_OFF;
+    if (debounce_gpio(GPIO_SWITCH_IN)) {
+        return CHOKE_ON;   // Switch closed (LOW)
     }
-    if (cnt == 1) { if (g2) return CHOKE_ON; if (g3) return CHOKE_OFF; return STANDBY; }
-    return apply_priority_arbitration();
+    return CHOKE_OFF;      // Switch open (HIGH)
+}
+
+ActuatorState read_actuator_state(void)
+{
+    if (debounce_gpio(GPIO_ACTUATOR_UP)) {
+        return ACTUATOR_UP;
+    }
+    if (debounce_gpio(GPIO_ACTUATOR_DOWN)) {
+        return ACTUATOR_DOWN;
+    }
+    return ACTUATOR_STOP;  // Neither pin LOW → center position
 }
 
 bool state_has_changed(ChokeState new_state)
 {
     if (new_state != last_transmitted_state) {
-        LOGI("State: %s -> %s",
-             (last_transmitted_state == CHOKE_ON) ? "CHOKE_ON" :
-             (last_transmitted_state == CHOKE_OFF) ? "CHOKE_OFF" : "STANDBY",
-             (new_state == CHOKE_ON) ? "CHOKE_ON" :
-             (new_state == CHOKE_OFF) ? "CHOKE_OFF" : "STANDBY");
+        LOGI("Choke: %s -> %s",
+             (last_transmitted_state == CHOKE_ON) ? "ON" : "OFF",
+             (new_state == CHOKE_ON) ? "ON" : "OFF");
         last_transmitted_state = new_state;
         return true;
     }
     return false;
 }
 
+bool actuator_has_changed(ActuatorState new_state)
+{
+    if (new_state != last_transmitted_actuator) {
+        LOGI("Actuator: %s -> %s",
+             (last_transmitted_actuator == ACTUATOR_STOP) ? "STOP" :
+             (last_transmitted_actuator == ACTUATOR_UP) ? "UP" : "DOWN",
+             (new_state == ACTUATOR_STOP) ? "STOP" :
+             (new_state == ACTUATOR_UP) ? "UP" : "DOWN");
+        last_transmitted_actuator = new_state;
+        return true;
+    }
+    return false;
+}
+
 ChokeState get_last_transmitted_state(void) { return last_transmitted_state; }
+ActuatorState get_last_transmitted_actuator(void) { return last_transmitted_actuator; }
 
 #else
 // Slave: no GPIO switch reading needed
 void gpio_init_master(void) {}
 ChokeState read_switch_state(void) { return CHOKE_OFF; }
+ActuatorState read_actuator_state(void) { return ACTUATOR_STOP; }
 bool state_has_changed(ChokeState) { return false; }
+bool actuator_has_changed(ActuatorState) { return false; }
 ChokeState get_last_transmitted_state(void) { return CHOKE_OFF; }
+ActuatorState get_last_transmitted_actuator(void) { return ACTUATOR_STOP; }
 #endif
