@@ -181,10 +181,19 @@ prints at boot.
 **Rejection counter climbing.** Frames are arriving from the right MAC but
 failing CRC or version. Mixed firmware, or genuine RF corruption at range.
 
-**Board reboots in a loop.** The brownout detector is enabled; a supply that
-sags during WiFi transmit bursts will reset the board. Check the 5 V rail
-under load rather than disabling the detector - an ESP32 browning out
-mid-command should reset, not drive relays from an undefined state.
+**Board reboots in a loop.** Brownout. Measured on this hardware: with the
+detector armed, the slave reset roughly every two seconds the moment
+`link_init()` keyed the WiFi amplifier, and the pair could not link at all.
+The detector is therefore disabled by the `DISABLE_BROWNOUT_DETECTOR` flag in
+`platformio.ini`, and both nodes log a warning at boot saying so.
+
+That is a workaround, not a fix. The ESP32 arms the detector at the lowest
+threshold it offers (~2.43 V), so there was nothing left to tune - a rail
+collapsing that far is a supply problem. Until the 5 V rail is verified to
+hold through a transmit burst, a board that browns out mid-command resumes
+from an undefined state rather than resetting into the safe one; the task
+watchdog and the failsafe are what stand between that and a stuck output.
+Remove the flag once the supply is sorted.
 
 **Servo hunts or buzzes at an end stop.** Trim it via `calibration_save()`;
 the mechanical stop is probably inside the commanded travel.

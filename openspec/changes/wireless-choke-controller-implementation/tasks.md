@@ -46,7 +46,7 @@
 - [x] 4.10 Implement `outputs_go_safe()` as the failsafe entry point
 - [ ] 4.11 Bench test: scope GPIO 25 for 50 Hz at 1000 µs and 1500 µs
 - [ ] 4.12 **Bench test: confirm `CHOKE_ON` engages the choke and `CHOKE_OFF` releases it** (see 4.3)
-- [ ] 4.13 Bench test: verify the reversal dead time on a scope across both relay drives
+- [ ] 4.13 Bench test: verify the 50 ms reversal dead time on a scope across both relay drives — a release-build log cannot show this, as the reversal message is DEBUG level; use `slave-debug`
 - [ ] 4.14 Bench test: confirm whether the DOWN relay clicks at reset (GPIO 5 strapping)
 
 ## 5. ESP-NOW Link
@@ -78,11 +78,12 @@
 - [x] 6.7 Arm the ESP-IDF task watchdog over the loop task, 5 s, panic on expiry
 - [x] 6.8 Arm it after the boot lamp test so the boot sequence cannot trip it
 - [x] 6.9 Log at ERROR if the watchdog cannot be armed
-- [x] 6.10 Re-enable the ESP32 brownout detector — **removes the register write that disabled it**
+- [x] 6.10 Express the brownout detector as an explicit build flag rather than a bare register write, announced in the boot log
 - [ ] 6.11 Bench test: power off master, verify outputs go safe within 2 s and the red LED blinks
 - [ ] 6.12 Bench test: power master back on, verify control resumes and the fault clears
 - [ ] 6.13 Bench test: three trip/recover cycles with no hang and no stuck relay
 - [ ] 6.14 Bench test: verify a choke command active before an outage is re-applied after it
+- [ ] 6.15 **Fix the 5 V rail so `DISABLE_BROWNOUT_DETECTOR` can be removed** — the rail collapses below 2.43 V on WiFi keying, which is a supply defect (top hardware item)
 
 ## 7. Indicators
 

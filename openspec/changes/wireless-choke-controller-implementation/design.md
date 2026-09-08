@@ -226,19 +226,30 @@ binary rather than tested at runtime. The previous runtime level was a global
 that `setup()` immediately overrode to DEBUG, so the mechanism cost RAM and
 branches while providing no actual control.
 
-### Decision 13: Brownout detector enabled
+### Decision 13: Brownout detector disabled by an explicit build flag
 
-**Choice:** Leave the ESP32 brownout detector at its default. The previous
-firmware disabled it with a register write in `setup()`.
+**Choice:** Disable the detector via `-D DISABLE_BROWNOUT_DETECTOR` in
+`platformio.ini`, with both nodes logging a warning at boot.
 
-**Rationale:** A board that browns out mid-command should reset, not continue
-driving relays from an undefined state. Reset-looping is a supply problem
-that should be visible and fixed, not suppressed. Documented in the
-troubleshooting guide so the symptom points at the cause.
+**History.** This was first changed the other way: the register write that
+disabled the detector was removed, on the reasoning that a board browning out
+mid-command should reset into the safe state rather than continue from an
+undefined one. Bench testing refuted that as deployable. With the detector
+armed, the slave reset roughly every two seconds the moment `link_init()`
+keyed the WiFi amplifier — 5 resets in 13 s — and the pair could not link at
+all. The ESP32 arms the detector at the lowest threshold it offers (~2.43 V),
+so there was no threshold left to tune; the choice was binary.
 
-**Risk:** if the 5 V rail genuinely sags during WiFi transmit bursts, the
-boards will reset-loop where they previously did not. That is the intended
-trade.
+**Rationale for the current state:** a system that cannot link is worse than
+one whose brownout protection is deferred to the watchdog. Expressing it as a
+build flag rather than a bare register write keeps the decision visible in
+`platformio.ini`, announced in the boot log, and reversible in one line.
+
+**Risk accepted:** with the detector off, a board that browns out mid-command
+resumes from an undefined state. The task watchdog and the failsafe are the
+remaining protection, and neither covers a corrupted-but-running board. A
+rail collapsing below 2.43 V is a supply defect and remains the top hardware
+item; the flag comes out when it is fixed.
 
 ## Risks / Trade-offs
 

@@ -23,6 +23,11 @@
 #include <Arduino.h>
 #include <esp_task_wdt.h>
 
+#ifdef DISABLE_BROWNOUT_DETECTOR
+#include "soc/rtc_cntl_reg.h"
+#include "soc/soc.h"
+#endif
+
 #if NODE_ROLE == MASTER
 #include "inputs.h"
 #else
@@ -30,6 +35,27 @@
 #include "failsafe.h"
 #include "outputs.h"
 #endif
+
+// The ESP32 brownout detector is armed by the bootloader at the lowest
+// threshold the part offers (sdkconfig LVL_SEL_0, ~2.43 V), so there is no
+// threshold left to tune - it is on or off.
+//
+// On this hardware it fires reproducibly the moment link_init() keys the WiFi
+// power amplifier, rebooting the board roughly every two seconds and leaving
+// the pair unable to link at all. Measured on the slave: 5 resets in 13 s.
+//
+// Disabling it is a real trade. A board that browns out mid-command resumes
+// from an undefined state rather than resetting into the safe one, so the
+// task watchdog and the failsafe are what stand between a sagging rail and a
+// stuck output. The correct fix is a supply that holds 5 V through a transmit
+// burst; until then this flag keeps the system operable, and it is a flag so
+// that turning it back off is one line in platformio.ini.
+static void supply_init(void)
+{
+#ifdef DISABLE_BROWNOUT_DETECTOR
+    REG_WRITE(RTC_CNTL_BROWN_OUT_REG, 0);
+#endif
+}
 
 static void supervision_init(void)
 {
@@ -188,10 +214,14 @@ static void slave_loop(void)
 // ==========================================================================
 void setup()
 {
+    supply_init();
     Serial.begin(115200);
 
     LOGI("Choke controller v%s, role %s, protocol v%d",
          FIRMWARE_VERSION, (NODE_ROLE == MASTER) ? "MASTER" : "SLAVE", PROTOCOL_VERSION);
+#ifdef DISABLE_BROWNOUT_DETECTOR
+    LOGW("Brownout detector DISABLED at build time - supply must be verified");
+#endif
 
     indicators_init();
     indicators_boot_sequence();

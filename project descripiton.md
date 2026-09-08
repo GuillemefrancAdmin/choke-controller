@@ -122,11 +122,19 @@ lamp test.
 | 5 V to servo | AWG 20 |
 | Ground return | AWG 20, star-grounded at the power entry |
 
-**Brownout.** The ESP32 brownout detector is left enabled at its default
-threshold. A board that browns out mid-command resets rather than driving
-relays from an undefined state, which is the behaviour this system wants. If
-the boards reset-loop, the 5 V rail is sagging under WiFi transmit bursts;
-fix the supply rather than disabling the detector.
+**Brownout.** The ESP32 arms its brownout detector at the lowest threshold the
+part offers (sdkconfig `LVL_SEL_0`, ~2.43 V). On the current bench hardware it
+fires reproducibly the instant `link_init()` keys the WiFi power amplifier,
+rebooting the slave roughly every two seconds and leaving the pair unable to
+link. Measured: 5 resets in 13 s.
+
+It is therefore disabled by the `DISABLE_BROWNOUT_DETECTOR` build flag, and
+both nodes log a warning at boot saying so. **This is a workaround.** A rail
+that collapses below 2.43 V is a supply defect, and with the detector off a
+board that browns out mid-command resumes from an undefined state rather than
+resetting into the safe one. The task watchdog (§5.5) and the failsafe (§5.4)
+are the remaining protection. Verify the 5 V rail under a transmit burst and
+remove the flag.
 
 ### 2.5 Servo Mechanical
 
@@ -493,9 +501,10 @@ begins tripping intermittently, and treat half of it as the working range.
 near the slave. The system should degrade into intermittent failsafe trips,
 not into incorrect actuation.
 
-**Supply sag.** Command the servo repeatedly while monitoring the 5 V rail on
-a scope. Any excursion below the brownout threshold will reset the board;
-that reset is correct behaviour and points at the supply.
+**Supply sag.** Scope the 5 V rail while the radio transmits and the servo
+moves. The detector is currently disabled because the rail was collapsing
+below 2.43 V on WiFi keying; the goal is to find and fix that so the flag can
+be removed. This is the highest-priority hardware item.
 
 **Timing.** With `LOG_LEVEL_DEBUG`, compare the master's command log
 timestamp against the slave's servo log timestamp. End-to-end command
