@@ -19,6 +19,7 @@
 volatile bool failsafe_active = false;
 
 static hw_timer_t* watchdog_timer = NULL;
+static bool servo_moved = false;   // latches once per failsafe episode; cleared on recovery
 static unsigned long last_packet_time = 0;
 static uint32_t led_last_toggle = 0;
 static bool led_state = false;
@@ -54,6 +55,7 @@ void failsafe_init(void)
     timerStart(watchdog_timer);
 
     failsafe_active = false;
+    servo_moved = false;
     last_packet_time = millis();
 
     LOGI("Failsafe initialized. Timeout: %dms", FAILSAFE_TIMEOUT_MS);
@@ -76,6 +78,8 @@ void failsafe_reset(void)
     if (failsafe_active) {
         LOGI("FAILSAFE RECOVERED: RF link restored at %lums", millis());
         failsafe_active = false;
+        // Re-arm: the next failsafe episode must drive the servo safe again.
+        servo_moved = false;
     }
 }
 
@@ -88,8 +92,6 @@ void failsafe_check(void)
 
     // Failsafe triggered - move servo to safe position
     // This runs in loop context (ISR set the flag)
-    static bool servo_moved = false;
-
     if (!servo_moved) {
         LOGW("FAILSAFE: No packet received in %dms - moving to safe position (0°)",
              FAILSAFE_TIMEOUT_MS);
