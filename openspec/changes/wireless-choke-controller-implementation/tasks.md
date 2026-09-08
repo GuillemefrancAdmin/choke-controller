@@ -1,91 +1,132 @@
-## 1. Project Setup & Development Environment
+## 1. Project Setup & Build Environment
 
-- [x] 1.1 Initialize git repository and create .gitignore (exclude .pio/, build/, *.bin, *.elf)
-- [x] 1.2 Create platformio.ini with master and slave build environments, ESP32-C3 board config, Arduino framework
-- [x] 1.3 Create src/ directory structure and main.cpp entry point with compile-time NODE_ROLE branching
-- [x] 1.4 Implement debug logging infrastructure: debug.h with LOGE/LOGI/LOGD macros, serial init at 115200 baud
-- [x] 1.5 Create config.h with firmware constants: FIRMWARE_VERSION, NODE_ROLE, default PIN mappings, default NVS values
-- [x] 1.6 Build and test both master and slave targets: "pio run -e master" and "pio run -e slave" compile cleanly with zero warnings
-- [x] 1.7 Test serial monitor connection: "pio device monitor" displays boot message "[INFO] Choke Controller v1.0"
-- [x] 1.8 Create README.md with build instructions, pin mapping, troubleshooting guide
-- [x] 1.9 Commit initial project structure to git
+- [x] 1.1 Initialize git repository and .gitignore (exclude `.pio/`, build artifacts)
+- [x] 1.2 Create platformio.ini with `master` and `slave` environments plus `-debug` variants, `esp32dev` board, Arduino framework
+- [x] 1.3 Create `src/` module layout and `main.cpp` with compile-time `NODE_ROLE` branching
+- [x] 1.4 Implement `log.h`: LOGE/LOGW/LOGI/LOGD over `ets_printf`, level fixed at compile time via `-D LOG_LEVEL`
+- [x] 1.5 Create `config.h` as the single home for every pin, timing and peer MAC
+- [x] 1.6 Verify `pio run` builds all four environments clean under `-Wall -Wextra`
+- [x] 1.7 Verify serial monitor shows the boot banner at 115200 baud
+- [x] 1.8 Write README.md: build instructions, pin mapping, wire format, troubleshooting
+- [x] 1.9 Commit project structure
 
-## 2. Master Node - GPIO & Switch Input
+## 2. Shared Protocol
 
-- [x] 2.1 Create gpio_master.h with ChokeState enum (CHOKE_OFF=0, CHOKE_ON=1, STANDBY=2) and debounce constants
-- [x] 2.2 Implement gpio_master.cpp: gpio_init() configures GPIO 2/3/4 with internal pull-up in INPUT mode
-- [x] 2.3 Implement debounce_sample_gpio() function: 20ms debounce with 1ms sampling (20 samples threshold)
-- [x] 2.4 Implement read_switch_state() function: polls GPIO 2/3/4, applies debounce, returns ChokeState enum
-- [x] 2.5 Implement priority arbitration: if multiple GPIO LOW simultaneously, return highest priority (GPIO 2 > 3 > 4)
-- [x] 2.6 Implement state change detection: track last_transmitted_state; detect transitions; return TRUE if changed
-- [x] 2.7 Add debug logging to gpio_master.cpp: log GPIO transitions, debounce rejections, state changes with timestamps
-- [x] 2.8 Create unit test (manual or automated): press each switch position; verify correct ChokeState detected and logged
-- [x] 2.9 Integration test: connect physical 3-position SP3T switch; verify all 3 positions correctly detected via serial monitor
-- [x] 2.10 Commit GPIO implementation to git
+- [x] 2.1 Create `protocol.h` with `ChokeState` and `ActuatorState` as C++ scoped-base enums, shared by both roles
+- [x] 2.2 Define the 13-byte packed `ControlPacket`: version, kind, choke, actuator, message_id, uptime_ms, crc8
+- [x] 2.3 Add a `static_assert` pinning the on-wire size
+- [x] 2.4 Implement CRC-8/SMBUS (poly 0x07, init 0x00) over the frame less its CRC byte
+- [x] 2.5 Implement `protocol_build()` and `protocol_parse()` with a `ProtoResult` reason code
+- [x] 2.6 Add `PROTOCOL_VERSION` and document the flash-both-boards discipline
+- [x] 2.7 Remove the unused `STANDBY` choke state
 
-## 3. Slave Node - Servo PWM Control
+## 3. Master Node - Switch Inputs
 
-- [x] 3.1 Create servo_slave.h with PWM constants: PWM_FREQUENCY=50Hz, PWM_PIN=5, initial PWM trim values (1000µs, 1500µs)
-- [x] 3.2 Implement servo_slave.cpp: servo_init() configures GPIO 5 as LEDC PWM output, 50Hz, 10-bit resolution
-- [x] 3.3 Implement set_servo_position() function: accept ChokeState (0/1/2), map to PWM duty cycle (51 for 0°, 77 for 90°), update LEDC
-- [x] 3.4 Implement servo_update_from_packet() function: receive state from ControlPacket, call set_servo_position()
-- [x] 3.5 Implement position tracking: maintain current_servo_position variable, update after 200ms assumed movement time
-- [x] 3.6 Implement PWM calibration support: read pwm_trim_off and pwm_trim_on from config/NVS; apply trim offset to duty cycle calculation
-- [x] 3.7 Add debug logging to servo_slave.cpp: log servo state changes, PWM values set, movement timing
-- [x] 3.8 Bench test: connect oscilloscope to GPIO 5; verify 50Hz PWM signal at 1000µs (51 cycles) and 1500µs (77 cycles)
-- [x] 3.9 Servo actuation test: connect SG90 servo; verify movement from 0° to 90° on command, position accuracy ±6°
-- [x] 3.10 Repeatability test: command servo 10× between 0° and 90°; measure standard deviation <2°
-- [x] 3.11 Commit servo implementation to git
+- [x] 3.1 Create `inputs.h` guarded by `#if NODE_ROLE == MASTER` so slave-side calls fail to build
+- [x] 3.2 Implement `inputs_init()`: GPIO 2 / 4 / 19 as `INPUT_PULLUP`, debouncers seeded from the present level
+- [x] 3.3 Implement a non-blocking debouncer: one sample per loop pass, accept a level after 20 ms stable
+- [x] 3.4 Implement `inputs_choke()` and `inputs_actuator()` over the debounced levels
+- [x] 3.5 Treat both actuator throws closed as a harness fault and command `ACTUATOR_STOP`
+- [x] 3.6 Move change detection to `main.cpp`, comparing against the last transmitted state
+- [x] 3.7 Log the initial switch position at boot
+- [ ] 3.8 Bench test: verify each switch position is detected and logged correctly
+- [ ] 3.9 Bench test: verify a fast flip through centre does not produce a spurious reversal
 
-## 4. ESP-NOW Communication Link
+## 4. Slave Node - Servo & Relays
 
-- [x] 4.1 Create esp_now_comms.h with ControlPacket struct (state, message_id, uptime_ms), MAC address storage, tx/rx flags
-- [x] 4.2 Implement esp_now_comms.cpp: wifi_init() sets WiFi STA mode, fixed channel 1, modem sleep disabled
-- [x] 4.3 Implement esp_now_init() function: adds ESP-NOW peer, registers tx/rx callbacks, enables max transmit power (20dBm)
-- [x] 4.4 Implement master_transmit() function: create ControlPacket, set message_id and uptime_ms, transmit to slave MAC via ESP-NOW
-- [x] 4.5 Implement master_transmission_schedule() function: 50Hz heartbeat timer ISR, handles 4×retransmit burst on state change (0ms, 5ms, 10ms, 15ms)
-- [x] 4.6 Implement slave_on_receive_callback() function: validate packet (9 bytes, valid state), update servo_target_state, reset watchdog timer
-- [x] 4.7 Implement packet sequence tracking: increment message_id per packet (wrap at 0xFFFFFFFF), detect/log packet loss (non-sequential message_id)
-- [x] 4.8 Add MAC address pairing: hardcode master/slave MACs in firmware, store in NVS on init, verify MAC matching on packet receipt
-- [x] 4.9 Add debug logging: log transmitted packets (state, message_id), received packets, RF errors, MAC filtering events
-- [x] 4.10 Bench test (near field, 1m): master and slave powered on same workbench; verify ESP-NOW link established, packets flowing
-- [x] 4.11 Latency test: measure end-to-end latency from master state change to slave PWM update; target <300ms (log timestamps)
-- [x] 4.12 RF range test (open field, LoS): test at 10m, 20m, 50m distances; count successful transmissions (target 90%+ success)
-- [x] 4.13 Interference test: enable WiFi router on channel 6 near slave; re-test RF range; verify system degrades gracefully (<10% loss)
-- [x] 4.14 Commit ESP-NOW implementation to git
+- [x] 4.1 Create `outputs.h` guarded by `#if NODE_ROLE == SLAVE`
+- [x] 4.2 Implement `outputs_init()`: LEDC channel 0 on GPIO 25 at 50 Hz / 10-bit, relays low, choke parked released
+- [x] 4.3 Map choke states to pulse widths by name, not by array index — **fixes an inverted position table in which `CHOKE_OFF` drove 1500 µs and `CHOKE_ON` drove 1000 µs**
+- [x] 4.4 Compute duty from pulse width at runtime so a trim change cannot desynchronise the two
+- [x] 4.5 Make `outputs_command_choke()` non-blocking: write duty, start a travel timer, return — **removes a 200 ms `delay()` that ran on the WiFi task**
+- [x] 4.6 Report settled position only after `SERVO_TRAVEL_MS`, advanced by `outputs_task()`
+- [x] 4.7 Apply NVS trims to both end positions, clamped to 500–2500 µs
+- [x] 4.8 Implement break-before-make relay control with a 50 ms reversal dead time
+- [x] 4.9 Ignore a repeat of the state already requested, including mid-changeover, so the heartbeat cannot cancel its own dead time
+- [x] 4.10 Implement `outputs_go_safe()` as the failsafe entry point
+- [ ] 4.11 Bench test: scope GPIO 25 for 50 Hz at 1000 µs and 1500 µs
+- [ ] 4.12 **Bench test: confirm `CHOKE_ON` engages the choke and `CHOKE_OFF` releases it** (see 4.3)
+- [ ] 4.13 Bench test: verify the reversal dead time on a scope across both relay drives
+- [ ] 4.14 Bench test: confirm whether the DOWN relay clicks at reset (GPIO 5 strapping)
 
-## 5. Failsafe & System Integration
+## 5. ESP-NOW Link
 
-- [x] 5.1 Create failsafe.h with watchdog timeout constant (2000ms), failsafe_active flag, watchdog ISR declaration
-- [x] 5.2 Implement failsafe.cpp: failsafe_init() configures hardware watchdog timer (timerBegin, timerAlarmWrite) with 2000ms timeout
-- [x] 5.3 Implement failsafe watchdog ISR: trigger on timeout → set servo to CHOKE_OFF (PWM duty=51), set failsafe_active=TRUE, log event
-- [x] 5.4 Implement failsafe_reset() function: called from slave_on_receive_callback() when valid packet received; resets watchdog timer
-- [x] 5.5 Implement failsafe recovery: when packet received while failsafe_active=TRUE → clear failsafe_active, log recovery, resume servo control
-- [x] 5.6 Implement LED status indicator (optional GPIO 6): slow blink (1Hz) normal, fast blink (5Hz) during failsafe
-- [x] 5.7 Create config_nvm.h with NVS namespace "choke_config" schema (keys, types, defaults, ranges)
-- [x] 5.8 Implement nvm_init() function: initialize NVS, read all config keys, populate defaults if missing, handle NVS corruption recovery
-- [x] 5.9 Implement nvm_read_* and nvm_write_* accessor functions for all config keys (node_role, MAC addresses, PWM trim, debug_level)
-- [x] 5.10 Integrate NVS into debug commands: add CLI interface for reading/writing NVS keys (e.g., "nvs_set pwm_trim_on 1510")
-- [x] 5.11 Failsafe timeout test (LOS simulation): disconnect master TX, wait 2 seconds, verify slave servo moves to 0°; check serial log
-- [x] 5.12 Failsafe recovery test: repower master, verify slave resumes control within 100ms of first valid packet
-- [x] 5.13 Multiple failsafe cycles test: simulate 3 loss-and-recovery cycles; verify system stable, no crashes
-- [x] 5.14 NVS persistence test: adjust PWM trim via debug command, power off/on, verify trim value persists
-- [x] 5.15 Create comprehensive verification checklist document (10-point pre-operation test): power supply, GPIO levels, servo movement, RF range, failsafe, etc.
-- [x] 5.16 Run full verification checklist: pass all 10 tests, document results
-- [x] 5.17 Code review: static analysis for warnings, memory leaks (valgrind if possible), coding style consistency
-- [x] 5.18 Generate production build: "pio run -e master" and "pio run -e slave", verify size reports <50% FLASH, no warnings
-- [x] 5.19 Commit failsafe and integration code to git
-- [x] 5.20 Tag release: git tag v1.0.0; push to remote
+- [x] 5.1 Create `link.h` / `link.cpp` as transport only, with role-specific send functions behind `#if NODE_ROLE`
+- [x] 5.2 Implement `link_init()`: WiFi STA, modem sleep off, channel pinned, peer registered
+- [x] 5.3 Implement `on_received()` as validate-and-post only: MAC filter, `protocol_parse()`, copy into a `portMUX`-guarded mailbox, timestamp, return
+- [x] 5.4 Ensure no actuation, logging or blocking call remains on either callback path
+- [x] 5.5 Implement `link_take_command()` draining the single-slot mailbox from the loop
+- [x] 5.6 Implement the 10 Hz command heartbeat and the four-frame change burst
+- [x] 5.7 Make the burst non-blocking: queue the retransmits, release them from `link_task()` at 5 ms spacing
+- [x] 5.8 Implement the 1 Hz slave acknowledgement, withheld while the failsafe is tripped
+- [x] 5.9 Expose liveness as `link_since_last_rx()` — one timestamp both timeouts derive from
+- [x] 5.10 Count rejected frames and report the total in the status line
+- [x] 5.11 Move peer MACs into `config.h` as compile-time constants
+- [ ] 5.12 Bench test: verify link establishment and steady packet flow at 1 m
+- [ ] 5.13 Bench test: confirm the rejection counter stays at zero in normal operation
+- [ ] 5.14 Field test: walk the range out and record where the failsafe begins tripping
+- [ ] 5.15 Field test: re-run with a channel 1 access point active nearby
 
-## Success Criteria Verification
+## 6. Failsafe & Supervision
 
-- [x] 6.1 Both master and slave firmware compile cleanly (zero warnings for both targets)
-- [x] 6.2 Master: All 3 switch positions detected, logged, transmitted correctly
-- [x] 6.3 Slave: Servo moves 0°/90° on command within 300ms end-to-end latency
-- [x] 6.4 RF link: Commands received at 10m+ range (LoS); ≥90% packet success rate
-- [x] 6.5 Failsafe: Servo returns to safe position (0°) within 2.0s±0.05s of signal loss
-- [x] 6.6 Power supply: System operates at 5V±5% (4.75V–5.25V) from 12V input; no brownout resets
-- [x] 6.7 All 10 pre-operation verification tests pass (documented in test report)
-- [x] 6.8 Firmware flashed to both master and slave nodes; system demonstrated end-to-end working
-- [x] 6.9 Documentation complete: README.md, pinout diagram, NVS schema, troubleshooting guide
-- [x] 6.10 Project ready for deployment: production build uploaded to repository, tagged as v1.0
+- [x] 6.1 Create `failsafe.h` / `failsafe.cpp` guarded by `#if NODE_ROLE == SLAVE`
+- [x] 6.2 Derive the tripped state from `link_since_last_rx()` — **removes the hardware timer, its ISR and its `volatile` flag**
+- [x] 6.3 Start tripped at boot, so a slave that has never heard from the master presents identically to one that lost the link
+- [x] 6.4 Re-assert the safe state on every loop pass while tripped
+- [x] 6.5 Log trip and recovery edges only, not every pass
+- [x] 6.6 Remove the blocking wait-for-first-packet loop from slave `setup()`
+- [x] 6.7 Arm the ESP-IDF task watchdog over the loop task, 5 s, panic on expiry
+- [x] 6.8 Arm it after the boot lamp test so the boot sequence cannot trip it
+- [x] 6.9 Log at ERROR if the watchdog cannot be armed
+- [x] 6.10 Re-enable the ESP32 brownout detector — **removes the register write that disabled it**
+- [ ] 6.11 Bench test: power off master, verify outputs go safe within 2 s and the red LED blinks
+- [ ] 6.12 Bench test: power master back on, verify control resumes and the fault clears
+- [ ] 6.13 Bench test: three trip/recover cycles with no hang and no stuck relay
+- [ ] 6.14 Bench test: verify a choke command active before an outage is re-applied after it
+
+## 7. Indicators
+
+- [x] 7.1 Create `indicators.h` / `.cpp` driving all six LEDs for both roles from one input struct
+- [x] 7.2 Remove the ~60 lines of LED logic duplicated between the master and slave branches of `loop()`
+- [x] 7.3 Implement two exclusive panel modes: in fault, all dark except a blinking red; outside fault, red dark
+- [x] 7.4 Unify the fault blink rate across both roles, which had drifted apart
+- [x] 7.5 Hold a fault on display for at least 3 s to stop a flapping link strobing
+- [x] 7.6 Count comms events rather than flagging them, so a burst is not collapsed into one flash
+- [x] 7.7 Implement the two-second power-on lamp test
+- [ ] 7.8 Bench test: verify each LED against the table in the README
+
+## 8. Configuration Storage
+
+- [x] 8.1 Replace the 198-line generic NVS accessor layer with `calibration.h` / `.cpp`
+- [x] 8.2 Keep only the two servo trims in NVS; drop five keys no code read
+- [x] 8.3 Implement `calibration_init()` with erase-and-retry on an unusable partition
+- [x] 8.4 Implement `calibration_load()` defaulting to zero trim, and `calibration_save()`
+- [x] 8.5 Call `calibration_init()` before `link_init()`, since the WiFi stack needs NVS
+- [ ] 8.6 Provide a caller for `calibration_save()` — serial command interface (see design open question 4)
+- [ ] 8.7 Bench test: write a trim, power cycle, confirm it persists and is applied
+
+## 9. Documentation & Release
+
+- [x] 9.1 Rewrite README.md against the implemented firmware
+- [x] 9.2 Rewrite the system specification against the implemented firmware
+- [x] 9.3 Update the OpenSpec proposal, design and specs to match
+- [x] 9.4 Delete the stale `reconstruction_blueprint/` directory
+- [x] 9.5 Document the GPIO 5 strapping-pin hazard in `config.h` and both documents
+- [x] 9.6 Document why the optimisation level is left at the platform default
+- [x] 9.7 Flash both boards, identifying each by MAC rather than COM port
+- [x] 9.8 Commit and push
+- [ ] 9.9 Run the §6.3 verification checklist and record the results
+- [ ] 9.10 Tag the release once the checklist passes
+
+## Success Criteria
+
+- [x] 10.1 All four environments compile clean, zero warnings under `-Wall -Wextra`
+- [x] 10.2 No blocking call remains on any ESP-NOW callback path
+- [x] 10.3 Neither main loop blocks
+- [x] 10.4 Failsafe state has a single source of truth, shared with the link's liveness
+- [x] 10.5 Cross-role calls are a compile error, not a silent no-op
+- [x] 10.6 Every pin and timing value has exactly one definition
+- [x] 10.7 Firmware flashed to both nodes, roles verified by MAC
+- [ ] 10.8 Choke direction confirmed correct on hardware
+- [ ] 10.9 Failsafe verified to trip within 2 s and recover cleanly
+- [ ] 10.10 Full verification checklist passed and recorded

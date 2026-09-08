@@ -1,89 +1,83 @@
 ## ADDED Requirements
 
-### Requirement: GPIO input configuration
-The master node SHALL configure GPIO 2, GPIO 3, and GPIO 4 as digital inputs with internal pull-up resistors enabled. All three pins SHALL be monitored continuously via interrupt-driven polling or dedicated ISR.
+### Requirement: Switch input configuration
+The master SHALL configure three inputs as `INPUT_PULLUP`: the choke toggle on `SW_CHOKE_PIN` (GPIO 2), and the two throws of a centre-off actuator switch on `SW_ACTUATOR_UP_PIN` (GPIO 4) and `SW_ACTUATOR_DOWN_PIN` (GPIO 19). All switches close to ground, so a closed contact reads LOW.
 
-#### Scenario: GPIO initialization
-- **WHEN** master node boots
-- **THEN** GPIO 2, 3, and 4 are configured as inputs with internal pull-up and set to ISR mode
+#### Scenario: Input initialization
+- **WHEN** `inputs_init()` runs
+- **THEN** all three pins are configured with internal pull-ups, each debouncer is seeded with the level present at that moment, and the initial choke and actuator positions are logged
 
-### Requirement: 3-position switch input
-The master SHALL read a physical SP3T (Single Pole Three Throw) 3-position selector switch wired as: common pole to GND, throw 1 to GPIO 2 (CHOKE_ON), throw 2 to GPIO 3 (CHOKE_OFF), throw 3 to GPIO 4 (STANDBY). Only one GPIO SHALL be pulled LOW at any time (switch mechanical exclusive); all others HIGH (~3.3V).
+#### Scenario: Initial state reflects reality
+- **WHEN** the master boots with the choke toggle already closed
+- **THEN** the seeded state reports `CHOKE_ON` immediately, rather than reporting `CHOKE_OFF` until the first debounce window elapses
 
-#### Scenario: Switch in CHOKE_ON position
-- **WHEN** user moves switch to position 1 (mechanical connection to GPIO 2)
-- **THEN** GPIO 2 reads LOW (~0V), GPIO 3 reads HIGH (~3.3V), GPIO 4 reads HIGH
+### Requirement: Non-blocking debounce
+Each input SHALL be sampled exactly once per call to `inputs_poll()`, which is called once per pass of the main loop. A sampled level SHALL be accepted only after it has held unchanged for `DEBOUNCE_STABLE_MS` (20 ms). The debounce SHALL NOT block, delay, or sample in a loop.
 
-#### Scenario: Switch in CHOKE_OFF position
-- **WHEN** user moves switch to position 2
-- **THEN** GPIO 3 reads LOW, GPIO 2 reads HIGH, GPIO 4 reads HIGH
+#### Scenario: One sample per pass
+- **WHEN** `inputs_poll()` is called
+- **THEN** each pin is read once and the function returns, with no call to `delay()` and no repeated sampling
 
-#### Scenario: Switch in STANDBY position
-- **WHEN** user moves switch to position 3
-- **THEN** GPIO 4 reads LOW, GPIO 2 reads HIGH, GPIO 3 reads HIGH
+#### Scenario: Stable transition accepted
+- **WHEN** a contact closes and stays closed
+- **THEN** the new level is accepted 20 ms later and reported by `inputs_choke()` or `inputs_actuator()`
 
-### Requirement: Software debounce
-The master SHALL implement 20ms software debounce on each GPIO input. When a GPIO changes state, the master SHALL sample the GPIO every 1ms for 20 consecutive samples; only if all 20 samples match SHALL the state be considered valid. Bouncing transitions (changes within 20ms) SHALL be ignored.
+#### Scenario: Bounce rejected
+- **WHEN** a contact bounces for 8 ms before settling
+- **THEN** the bounce restarts the stability window and only the settled level is accepted, at the cost of loop passes rather than milliseconds of stalled loop
 
-#### Scenario: Valid state transition
-- **WHEN** GPIO 2 transitions from HIGH to LOW and remains LOW for 20+ms
-- **THEN** master recognizes CHOKE_ON state change and transmits new ControlPacket
+#### Scenario: Loop budget preserved
+- **WHEN** all three inputs are bouncing simultaneously
+- **THEN** the pass still completes in microseconds, leaving the 100 ms heartbeat schedule intact
 
-#### Scenario: Mechanical bounce rejection
-- **WHEN** GPIO 2 bounces: HIGH → LOW → HIGH → LOW (within 15ms total)
-- **THEN** master ignores intermediate states and waits for 20ms stable LOW before recognizing change
+### Requirement: Choke state reporting
+`inputs_choke()` SHALL report `CHOKE_ON` when the debounced choke input is closed and `CHOKE_OFF` when it is open.
 
-### Requirement: State machine and priority arbitration
-The master SHALL maintain a ChokeState enumeration (CHOKE_OFF=0, CHOKE_ON=1, STANDBY=2) representing the current switch position. If multiple GPIO pins are LOW simultaneously (indicating switch malfunction), the master SHALL apply priority: GPIO 2 > GPIO 3 > GPIO 4 (GPIO 2 has highest priority). The dominant state SHALL be transmitted and logged.
+#### Scenario: Choke engaged
+- **WHEN** the choke toggle is closed to ground and the level has been stable for 20 ms
+- **THEN** `inputs_choke()` returns `CHOKE_ON`
 
-#### Scenario: Normal single-position switch
-- **WHEN** switch is in valid position (exactly one GPIO LOW)
-- **THEN** master maps LOW GPIO to ChokeState and transmits corresponding state
+#### Scenario: Choke released
+- **WHEN** the choke toggle is open
+- **THEN** `inputs_choke()` returns `CHOKE_OFF`
 
-#### Scenario: Multi-position edge case
-- **WHEN** switch transitions and briefly connects to multiple positions (bouncing)
-- **THEN** master applies priority arbitration: if GPIO 2 and 3 both LOW, GPIO 2 (CHOKE_ON) takes priority; debug log shows priority used
+### Requirement: Actuator state reporting and fault handling
+`inputs_actuator()` SHALL report `ACTUATOR_UP` when only the UP throw is closed, `ACTUATOR_DOWN` when only the DOWN throw is closed, and `ACTUATOR_STOP` when neither is closed. If both throws read closed, it SHALL report `ACTUATOR_STOP`.
 
-### Requirement: State change detection and transmission
-The master SHALL detect when ChokeState changes from previous cycle. On state change, the master SHALL immediately transmit a ControlPacket with new state, then trigger the 4×retransmit burst protocol (immediate + 3 retransmits at 5ms intervals).
+#### Scenario: Centre position
+- **WHEN** neither throw is closed
+- **THEN** `inputs_actuator()` returns `ACTUATOR_STOP`
 
-#### Scenario: State change from CHOKE_OFF to CHOKE_ON
-- **WHEN** debounced GPIO 2 (CHOKE_ON) is detected as different from last_transmitted_state
-- **THEN** master transmits ControlPacket with state=1 immediately, then retransmits 3× within 15ms
+#### Scenario: Single direction selected
+- **WHEN** the UP throw alone is closed
+- **THEN** `inputs_actuator()` returns `ACTUATOR_UP`
 
-#### Scenario: No state change (heartbeat only)
-- **WHEN** switch position remains at CHOKE_OFF for 100ms
-- **THEN** master transmits ControlPacket every 20ms (50 Hz heartbeat) with state=0, no burst retransmit
+#### Scenario: Both throws closed is treated as a harness fault
+- **WHEN** both throws read closed, which a centre-off switch cannot physically produce
+- **THEN** `inputs_actuator()` returns `ACTUATOR_STOP`, because a wiring fault must not be resolved by guessing a direction
 
-### Requirement: Input impedance and noise immunity
-Each GPIO input SHALL present >1 MΩ impedance to the switch circuit (internal pull-up only, no external pull-down). The system SHALL tolerate up to 100mV electrical noise on GPIO pins; debounce (20ms) provides EMI immunity.
+### Requirement: Change detection drives transmission
+The master SHALL compare the current debounced states against the last states it transmitted, and SHALL transmit a burst on any difference. It SHALL transmit a burst on its first pass after boot, so the slave receives the initial state without waiting for a heartbeat.
 
-#### Scenario: High-impedance measurement
-- **WHEN** voltmeter connected across GPIO 2 and GND (switch open, HIGH state)
-- **THEN** GPIO reads ~3.3V with <1µA draw (high impedance confirmed)
+#### Scenario: Change transmitted immediately
+- **WHEN** either the choke or the actuator state differs from the last transmitted state
+- **THEN** the transition is logged and a four-frame burst carrying the new state is sent
 
-#### Scenario: Noise immunity
-- **WHEN** 50mV EMI noise appears on GPIO 3 line (from nearby servo PWM)
-- **THEN** debounce logic filters noise; state remains stable, no spurious transitions
+#### Scenario: Initial state transmitted at startup
+- **WHEN** the master completes its first loop pass
+- **THEN** it transmits a burst carrying the current switch positions, whatever they are
 
-### Requirement: Logical levels and timing
-GPIO HIGH level SHALL be defined as 2.4V–5.0V (CMOS logic). GPIO LOW level SHALL be 0V–0.8V. Debounce sampling interval SHALL be 1ms ±10%; total debounce time (20 samples × 1ms) SHALL be 20ms ±200µs.
+#### Scenario: Unchanged state falls back to the heartbeat
+- **WHEN** neither state has changed since the last transmission
+- **THEN** the master transmits a single frame once `ESPNOW_HEARTBEAT_MS` has elapsed
 
-#### Scenario: GPIO logical HIGH
-- **WHEN** voltmeter reads 3.3V on GPIO 2 (switch open)
-- **THEN** firmware interprets as HIGH (not pressed)
+### Requirement: Master-only compilation
+The declarations in `inputs.h` SHALL be guarded by `#if NODE_ROLE == MASTER`, and the implementation SHALL compile to nothing for the slave role. Calling a master input function from slave-role code SHALL be a compile error rather than a silent no-op.
 
-#### Scenario: GPIO logical LOW
-- **WHEN** voltmeter reads 0.1V on GPIO 2 (switch position 1, mechanical contact)
-- **THEN** firmware interprets as LOW (pressed); after 20ms debounce delay, state is valid
+#### Scenario: Slave build excludes switch input code
+- **WHEN** the slave target is built
+- **THEN** `inputs.cpp` contributes no code and no stub functions exist to be called by accident
 
-### Requirement: Logging and diagnostics
-The master SHALL log all GPIO state changes (before debounce, after debounce), debounce rejection events, priority arbitration decisions, and ChokeState transitions. Logs SHALL include timestamp (milliseconds) and state value.
-
-#### Scenario: Logging GPIO transition
-- **WHEN** GPIO 2 transitions from HIGH to LOW and passes 20ms debounce
-- **THEN** serial output contains: "[12345ms] [INFO] GPIO 2: HIGH→LOW (CHOKE_ON state) - transmitted"
-
-#### Scenario: Logging debounce rejection
-- **WHEN** GPIO 2 bounces and fails 20ms debounce
-- **THEN** serial output contains: "[12350ms] [DEBUG] GPIO 2: bounce detected (samples 0-5 LOW, 6-8 HIGH) - rejected"
+#### Scenario: Cross-role call fails to build
+- **WHEN** slave-role code calls `inputs_choke()`
+- **THEN** compilation fails, rather than the call returning a fabricated default at runtime

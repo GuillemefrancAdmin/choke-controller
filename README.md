@@ -1,106 +1,194 @@
 # Wireless Choke Controller
 
-A two-node wireless choke control system using ESP32-C3 SuperMini boards with ESP-NOW protocol. The master node reads a 3-position selector switch and broadcasts state changes wirelessly; the slave node receives commands and drives an SG90 servo.
+A two-node ESP-NOW link between a panel and an engine bay. The **master**
+reads the operator's switches; the **slave** drives a choke servo and a pair
+of linear-actuator relays. Both nodes run the same source tree, built twice
+with a different `NODE_ROLE`.
 
-## Hardware Requirements
+If the slave stops hearing from the master, it releases the choke and opens
+both relays. That failsafe is the point of the system; everything else exists
+to serve it.
 
-- **Master Node:** ESP32-C3 SuperMini + SP3T 3-position selector switch
-- **Slave Node:** ESP32-C3 SuperMini + SG90 micro servo
-- **Power Supply:** 12V DC → LM7805 5V regulator (2A rating)
-- **Wiring:** See pin mapping below
+- **Boards:** 2 x ESP32-D0WD-V3 DevKit (`esp32dev`)
+- **Link:** ESP-NOW, channel 1, unencrypted, MAC-paired
+- **Toolchain:** PlatformIO, `espressif32@7.1.0`, Arduino framework
 
-## Pin Mapping
+## How it works
 
-### Master Node
-| GPIO | Component       | Function      |
-|------|----------------|---------------|
-| 2    | SP3T Throw 1   | CHOKE_ON      |
-| 3    | SP3T Throw 2   | CHOKE_OFF     |
-| 4    | SP3T Throw 3   | STANDBY       |
-| GND  | SP3T Common    | Ground        |
+The master samples its switches every 5 ms with a 20 ms debounce and
+transmits at 10 Hz. A change is sent as a four-frame burst 5 ms apart so a
+single collision cannot swallow it. The slave applies the last command it
+received and returns a 1 Hz acknowledgement.
 
-### Slave Node
-| GPIO | Component       | Function      |
-|------|----------------|---------------|
-| 5    | SG90 Signal    | PWM (50 Hz)   |
-| 5V   | SG90 VCC (red) | Power         |
-| GND  | SG90 GND (brown)| Ground       |
-| 6    | LED (optional) | Status indicator |
+Neither loop blocks. The ESP-NOW receive callback validates a frame and drops
+it in a mailbox; all actuation happens on the main loop, because the callback
+runs on the WiFi task and stalling it drops packets.
 
-## Build Instructions
+Two independent timeouts guard the link:
 
-### Prerequisites
-- [PlatformIO](https://platformio.org/) (VS Code extension or CLI)
-- ESP32-C3 board support (installed automatically)
+| Timeout | Node | Window | Effect |
+|---|---|---|---|
+| `FAILSAFE_TIMEOUT_MS` | slave | 2 s | choke released, relays open, red LED blinks |
+| `LINK_TIMEOUT_MS` | master | 5 s | red LED blinks |
 
-### Clone and Build
+The slave's window is the shorter one deliberately: the actuator goes safe
+before the panel admits there is a problem.
+
+A task watchdog reboots either board if its loop stalls for 5 s. A reboot
+re-runs `setup()`, which parks the outputs in the safe state.
+
+## Wire format
+
+13 bytes, little-endian, defined in [protocol.h](src/protocol.h).
+
+| Field | Bytes | Notes |
+|---|---|---|
+| `version` | 1 | `PROTOCOL_VERSION`; mismatched frames are dropped |
+| `kind` | 1 | `PKT_COMMAND` (master to slave) or `PKT_ACK` (slave to master) |
+| `choke` | 1 | `CHOKE_OFF` / `CHOKE_ON` |
+| `actuator` | 1 | `ACTUATOR_STOP` / `ACTUATOR_UP` / `ACTUATOR_DOWN` |
+| `message_id` | 4 | per-sender sequence counter |
+| `uptime_ms` | 4 | sender uptime, diagnostics only |
+| `crc8` | 1 | CRC-8/SMBUS over the preceding 12 bytes |
+
+A frame is accepted only if it comes from the paired MAC and passes CRC,
+version, kind and range checks. Anything else increments the rejection
+counter reported in the 10-second status line.
+
+**Both boards must be flashed together.** Bump `PROTOCOL_VERSION` whenever
+the struct changes, so a half-upgraded pair refuses to talk rather than
+misinterpreting fields.
+
+## Pin mapping
+
+Peer MAC addresses are compile-time constants in [config.h](src/config.h)
+(`MASTER_MAC` / `SLAVE_MAC`). Reflash both nodes if you swap a board.
+
+### Indicator LEDs - identical on both nodes
+
+| GPIO | LED | Meaning |
+|---|---|---|
+| 13 | green | steady on while the link is up |
+| 14 | blue | choke engaged |
+| 16 | yellow | flashes on every 5th packet |
+| 17 | - | actuator commanded UP |
+| 18 | - | actuator commanded DOWN |
+| 21 | red | blinks at 1 Hz in fault |
+
+The panel has exactly two modes. In fault every LED is dark except the red
+one; otherwise the red one is dark. An unlit panel is never ambiguous.
+
+A fault stays displayed for at least 3 s (`LED_FAULT_MIN_MS`) so a link
+flapping at the edge of range does not produce an unreadable strobe.
+
+### Master - switch inputs
+
+All switches close to GND against an internal pull-up.
+
+| GPIO | Component | Function |
+|---|---|---|
+| 2 | SPST toggle | closed = choke ON |
+| 4 | On-Off-On, one throw | closed = actuator UP |
+| 19 | On-Off-On, other throw | closed = actuator DOWN |
+
+If both actuator throws read closed the harness is faulty, and the firmware
+commands STOP rather than guessing.
+
+### Slave - outputs
+
+| GPIO | Component | Function |
+|---|---|---|
+| 25 | SG90 servo signal | LEDC PWM, 50 Hz, 10-bit |
+| 4 | UP relay | HIGH energises |
+| 5 | DOWN relay | HIGH energises |
+
+Servo positions are 1000 us released (0 deg) and 1500 us engaged (90 deg),
+each adjustable by a per-unit trim stored in NVS.
+
+On a direction reversal both relay coils are opened for `RELAY_DEADTIME_MS`
+(50 ms) before the other closes, so the pair is never driven in both
+directions at once.
+
+> **GPIO 5 is a strapping pin.** The bootloader holds it high for roughly
+> 200 ms before `setup()` runs, so the DOWN relay may click on every reset.
+> Move that relay to a non-strapping pin if a reset-time twitch is not
+> acceptable on your hardware.
+
+## Configuration
+
+Pins and timings live in [config.h](src/config.h) so they show up in a diff.
+The only thing kept in flash is the per-unit servo trim, which is the only
+thing that legitimately differs between two boards running the same firmware.
+
+| NVS key | Namespace | Type | Default | Meaning |
+|---|---|---|---|---|
+| `pwm_trim_off` | `choke_config` | `int16` | 0 | us added to the released position |
+| `pwm_trim_on` | `choke_config` | `int16` | 0 | us added to the engaged position |
+
+Trimmed pulse widths are clamped to 500-2500 us. See
+[calibration.h](src/calibration.h).
+
+## Build
+
 ```bash
-git clone <repo-url>
-cd choke-controller
-pio run -e master           # Build master firmware
-pio run -e slave            # Build slave firmware
+pio run                          # both release targets
+pio run -e master -t upload      # flash the panel node
+pio run -e slave  -t upload      # flash the engine-bay node
+pio device monitor               # 115200 baud
 ```
 
-### Upload Firmware
-```bash
-pio run -e master -t upload   # Flash master node
-pio run -e slave -t upload    # Flash slave node
-```
+| Environment | Role | Logging | Notes |
+|---|---|---|---|
+| `master` | master | INFO | 460800 baud upload |
+| `slave` | slave | INFO | 115200 baud upload |
+| `master-debug` | master | DEBUG | `-g`, debug symbols |
+| `slave-debug` | slave | DEBUG | `-g`, debug symbols |
 
-### Serial Monitor
-```bash
-pio device monitor            # Open serial console (115200 baud)
-```
+Log level is fixed at compile time, so suppressed calls and their format
+strings are stripped from the binary. Optimisation is left at the platform
+default (`-Os`); see the comment in [platformio.ini](platformio.ini) for why
+overriding it is not worth the flash.
 
-Expected boot message:
-```
-[INFO] Choke Controller v1.0.0
-[INFO] Node Role: MASTER  (or SLAVE)
-```
+Both release targets build clean under `-Wall -Wextra`.
 
-## Build Environments
+## Source layout
 
-| Environment   | Target | Flags                         |
-|---------------|--------|-------------------------------|
-| `master`      | Master | `-D NODE_ROLE=MASTER` -O2    |
-| `slave`       | Slave  | `-D NODE_ROLE=SLAVE` -O2     |
-| `master-debug`| Master | `-D NODE_ROLE=MASTER` -O0 -g |
-| `slave-debug` | Slave  | `-D NODE_ROLE=SLAVE` -O0 -g  |
+| File | Responsibility |
+|---|---|
+| [config.h](src/config.h) | every pin, timing and peer MAC |
+| [protocol.h](src/protocol.h) / [.cpp](src/protocol.cpp) | shared states, wire format, CRC |
+| [link.h](src/link.h) / [.cpp](src/link.cpp) | ESP-NOW transport and liveness |
+| [inputs.h](src/inputs.h) / [.cpp](src/inputs.cpp) | master: non-blocking debounce |
+| [outputs.h](src/outputs.h) / [.cpp](src/outputs.cpp) | slave: servo PWM and relays |
+| [failsafe.h](src/failsafe.h) / [.cpp](src/failsafe.cpp) | slave: loss-of-signal |
+| [indicators.h](src/indicators.h) / [.cpp](src/indicators.cpp) | the six LEDs, both roles |
+| [calibration.h](src/calibration.h) / [.cpp](src/calibration.cpp) | servo trim in NVS |
+| [log.h](src/log.h) | compile-time-levelled serial logging |
+| [main.cpp](src/main.cpp) | setup and loop for each role |
 
-## Power Supply
-
-- Input: 12V ±10% (10.8V–13.2V)
-- Regulation: LM7805 5V linear regulator (2A rating)
-- Decoupling: 47µF + 0.1µF at input, 10µF + 0.1µF at output
-- Protection: 1A fast-blow fuse on 12V input line
+Role-specific declarations sit behind `#if NODE_ROLE == ...` in their
+headers, so calling into the wrong half is a compile error rather than a
+silently stubbed no-op.
 
 ## Troubleshooting
 
-### Build Errors
-- **`sdkconfig.h: No such file or directory`**: Clean build with `pio run -t clean` then rebuild
-- **Upload fails**: Check COM port, ensure board is connected in download mode
+**Slave sits in fault and never clears.** It has not received a valid frame.
+Check that both boards were flashed from the same commit - a
+`PROTOCOL_VERSION` mismatch is silent apart from the rejection counter in the
+status line. Then check `MASTER_MAC` / `SLAVE_MAC` against the MAC each board
+prints at boot.
 
-### Serial Monitor Issues
-- **No serial output**: Verify baud rate is 115200; check USB connection
-- **Garbled output**: Check baud rate matching; try different USB cable
+**Rejection counter climbing.** Frames are arriving from the right MAC but
+failing CRC or version. Mixed firmware, or genuine RF corruption at range.
 
-### Servo Not Moving
-- Check power supply (minimum 5V at servo)
-- Verify GPIO 5 PWM signal with oscilloscope
-- Ensure slave is compiled with `NODE_ROLE=SLAVE`
+**Board reboots in a loop.** The brownout detector is enabled; a supply that
+sags during WiFi transmit bursts will reset the board. Check the 5 V rail
+under load rather than disabling the detector - an ESP32 browning out
+mid-command should reset, not drive relays from an undefined state.
 
-## NVS Configuration
-
-| Key               | Type      | Default    | Description                |
-|-------------------|-----------|------------|----------------------------|
-| `node_role`       | uint8_t   | 2          | 1=MASTER, 2=SLAVE          |
-| `master_mac`      | uint8_t[6]| Hardcoded  | Master MAC for filtering   |
-| `slave_mac`       | uint8_t[6]| Hardcoded  | Slave MAC for addressing   |
-| `pwm_trim_off`    | uint16_t  | 1000       | 0° PWM pulse width (µs)    |
-| `pwm_trim_on`     | uint16_t  | 1500       | 90° PWM pulse width (µs)   |
-| `failsafe_timeout_ms`| uint32_t| 2000      | LOS timeout (ms)           |
-| `debug_level`     | uint8_t   | 1          | 0=OFF, 1=ERR, 2=INFO, 3=DBG |
+**Servo hunts or buzzes at an end stop.** Trim it via `calibration_save()`;
+the mechanical stop is probably inside the commanded travel.
 
 ## License
 
-Proprietary - Internal use only
+Proprietary - internal use only.

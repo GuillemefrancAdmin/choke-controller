@@ -1,337 +1,219 @@
 /**
  * @file main.cpp
- * @brief Wireless Choke Controller - Entry Point
+ * @brief Wireless choke controller - entry point.
  *
- * Compile-time NODE_ROLE branching (MASTER or SLAVE).
+ * One firmware, two roles, selected at build time by NODE_ROLE.
+ *
+ *   MASTER  reads the panel switches and transmits the operator's intent at
+ *           10 Hz, bursting on every change.
+ *   SLAVE   applies the last command it received to the servo and the
+ *           actuator relays, and falls back to the safe state if the
+ *           commands stop.
+ *
+ * Neither loop blocks. A stalled loop is caught by the task watchdog, which
+ * reboots the board and so re-runs the safe-state initialisation below.
  */
 
 #include "config.h"
-#include "debug.h"
-#include "config_nvm.h"
-#include "esp_rom_sys.h"
-#include "soc/soc.h"
-#include "soc/rtc_cntl_reg.h"
+#include "indicators.h"
+#include "link.h"
+#include "log.h"
+#include "protocol.h"
+
+#include <Arduino.h>
+#include <esp_task_wdt.h>
 
 #if NODE_ROLE == MASTER
-#include "gpio_master.h"
-#include "esp_now_comms.h"
-#elif NODE_ROLE == SLAVE
-#include "servo_slave.h"
-#include "esp_now_comms.h"
+#include "inputs.h"
+#else
+#include "calibration.h"
 #include "failsafe.h"
+#include "outputs.h"
 #endif
 
-volatile bool g_esp_now_connected = false;
+static void supervision_init(void)
+{
+    // panic = true: a stalled loop reboots the board rather than being logged
+    // and ignored. Coming back through setup() parks the outputs safely.
+    esp_err_t err = esp_task_wdt_init(TASK_WDT_TIMEOUT_S, true);
+    if (err != ESP_OK) {
+        LOGE("Task watchdog init failed (%d) - loop is unsupervised", (int)err);
+        return;
+    }
 
+    // The Arduino core may already have subscribed this task; that is success.
+    err = esp_task_wdt_add(NULL);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_ARG) {
+        LOGE("Task watchdog subscribe failed (%d) - loop is unsupervised", (int)err);
+        return;
+    }
+
+    LOGI("Task watchdog armed, %ds", TASK_WDT_TIMEOUT_S);
+}
+
+// ==========================================================================
+// Master
+// ==========================================================================
+#if NODE_ROLE == MASTER
+
+static void master_setup(void)
+{
+    inputs_init();
+    link_init();
+    LOGI("Master ready");
+}
+
+static void master_loop(void)
+{
+    static ChokeState    s_sent_choke    = CHOKE_OFF;
+    static ActuatorState s_sent_actuator = ACTUATOR_STOP;
+    static bool          s_primed        = false;
+    static uint32_t      s_last_tx       = 0;
+    static uint32_t      s_last_status   = 0;
+
+    const uint32_t now = millis();
+
+    inputs_poll();
+    link_task();
+
+    const ChokeState    choke    = inputs_choke();
+    const ActuatorState actuator = inputs_actuator();
+
+    const bool changed = !s_primed || choke != s_sent_choke || actuator != s_sent_actuator;
+
+    if (changed) {
+        LOGI("Command: choke %s -> %s, actuator %s -> %s",
+             choke_state_str(s_sent_choke), choke_state_str(choke),
+             actuator_state_str(s_sent_actuator), actuator_state_str(actuator));
+        s_sent_choke    = choke;
+        s_sent_actuator = actuator;
+        s_primed        = true;
+        link_send_command(choke, actuator, true);
+        s_last_tx = now;
+    } else if ((now - s_last_tx) >= ESPNOW_HEARTBEAT_MS) {
+        link_send_command(choke, actuator, false);
+        s_last_tx = now;
+    }
+
+    const bool link_up = (link_since_last_rx() < LINK_TIMEOUT_MS);
+
+    IndicatorInputs leds = {
+        .link_up  = link_up,
+        .fault    = !link_up,
+        .choke_on = (choke == CHOKE_ON),
+        .actuator = actuator,
+    };
+    indicators_update(&leds);
+
+    if ((now - s_last_status) >= STATUS_LOG_INTERVAL_MS) {
+        s_last_status = now;
+        LOGI("choke=%s actuator=%s link=%s rejected=%lu",
+             choke_state_str(choke), actuator_state_str(actuator),
+             link_up ? "up" : "down", (unsigned long)link_rejected_count());
+    }
+}
+
+#endif // NODE_ROLE == MASTER
+
+// ==========================================================================
+// Slave
+// ==========================================================================
+#if NODE_ROLE == SLAVE
+
+static void slave_setup(void)
+{
+    calibration_init();
+
+    int16_t trim_released = 0;
+    int16_t trim_engaged  = 0;
+    calibration_load(&trim_released, &trim_engaged);
+
+    outputs_init();
+    outputs_set_calibration(trim_released, trim_engaged);
+    failsafe_init();
+    link_init();
+
+    // No waiting for the master here. The failsafe already holds the outputs
+    // safe, and loop() reports "no link" on the panel until a command lands.
+    LOGI("Slave ready, waiting for commands");
+}
+
+static void slave_loop(void)
+{
+    static uint32_t s_last_ack    = 0;
+    static uint32_t s_last_status = 0;
+
+    const uint32_t now = millis();
+
+    link_task();
+
+    ControlPacket cmd;
+    if (link_take_command(&cmd)) {
+        outputs_command_choke((ChokeState)cmd.choke);
+        outputs_command_actuator((ActuatorState)cmd.actuator);
+    }
+
+    failsafe_task();
+    outputs_task();
+
+    const bool tripped = failsafe_tripped();
+
+    if (!tripped && (now - s_last_ack) >= ESPNOW_ACK_INTERVAL_MS) {
+        link_send_ack(outputs_choke_settled(), outputs_actuator());
+        s_last_ack = now;
+    }
+
+    IndicatorInputs leds = {
+        .link_up  = !tripped,
+        .fault    = tripped,
+        .choke_on = (outputs_choke_settled() == CHOKE_ON),
+        .actuator = outputs_actuator(),
+    };
+    indicators_update(&leds);
+
+    if ((now - s_last_status) >= STATUS_LOG_INTERVAL_MS) {
+        s_last_status = now;
+        LOGI("choke=%s actuator=%s failsafe=%s rejected=%lu",
+             choke_state_str(outputs_choke_settled()),
+             actuator_state_str(outputs_actuator()),
+             tripped ? "tripped" : "clear",
+             (unsigned long)link_rejected_count());
+    }
+}
+
+#endif // NODE_ROLE == SLAVE
+
+// ==========================================================================
+// Arduino entry points
+// ==========================================================================
 void setup()
 {
-    // Disable brownout detector early to prevent resets during WiFi/ESP-NOW init
-    REG_WRITE(RTC_CNTL_BROWN_OUT_REG, 0);
-
-    init_debug_serial();
     Serial.begin(115200);
-    delay(100);
-    ets_printf("\n[BOOT] Choke Controller v%s\n", FIRMWARE_VERSION);
-    ets_printf("[BOOT] Node Role: %s\n", (NODE_ROLE == MASTER) ? "MASTER" : "SLAVE");
-    ets_printf("[BOOT] Board: ESP32-D0WD-V3\n");
 
-    // Configure error LED (GPIO 21 🔴): OFF normally, blink on fault
-    pinMode(ERROR_LED_GPIO, OUTPUT);
-    digitalWrite(ERROR_LED_GPIO, LOW);
+    LOGI("Choke controller v%s, role %s, protocol v%d",
+         FIRMWARE_VERSION, (NODE_ROLE == MASTER) ? "MASTER" : "SLAVE", PROTOCOL_VERSION);
 
-    // Configure comms activity LED (GPIO 16 🟡)
-    pinMode(COMMS_LED_GPIO, OUTPUT);
-    digitalWrite(COMMS_LED_GPIO, LOW);
-
-    // Configure status LED (GPIO 13 🟢)
-    pinMode(STATUS_LED_GPIO, OUTPUT);
-    digitalWrite(STATUS_LED_GPIO, LOW);
-
-    // Configure choke status LED (GPIO 14 🔵)
-    pinMode(CHOKE_STATUS_LED_GPIO, OUTPUT);
-    digitalWrite(CHOKE_STATUS_LED_GPIO, LOW);
-
-    // Configure actuator direction LEDs (GPIO 17, 18)
-    pinMode(ACTUATOR_UP_LED_GPIO, OUTPUT);
-    pinMode(ACTUATOR_DOWN_LED_GPIO, OUTPUT);
-    digitalWrite(ACTUATOR_UP_LED_GPIO, LOW);
-    digitalWrite(ACTUATOR_DOWN_LED_GPIO, LOW);
-
-    // ================================================================
-    // LED startup sequence:
-    // Phase 1 - All LEDs rapid blink for 2 seconds
-    // ================================================================
-    const uint8_t all_leds[] = {
-        STATUS_LED_GPIO, CHOKE_STATUS_LED_GPIO, ERROR_LED_GPIO,
-        COMMS_LED_GPIO, ACTUATOR_UP_LED_GPIO, ACTUATOR_DOWN_LED_GPIO
-    };
-    for (int i = 0; i < 4; i++) {  // 4 cycles x 500ms = 2s
-        for (unsigned int j = 0; j < sizeof(all_leds); j++)
-            digitalWrite(all_leds[j], HIGH);
-        delay(250);
-        for (unsigned int j = 0; j < sizeof(all_leds); j++)
-            digitalWrite(all_leds[j], LOW);
-        delay(250);
-    }
-
-    // ================================================================
-    // Phase 2 - Status (🟢) + Comms (🟡) slow blink until link established
-    // (Handled in loop during init phase)
-    // ================================================================
-
-    nvm_init();
-    g_debug_level = LOG_LEVEL_DEBUG;
+    indicators_init();
+    indicators_boot_sequence();
 
 #if NODE_ROLE == MASTER
-    gpio_init_master();
-    esp_now_init_comms();
-
-    ets_printf("[BOOT] Master ready immediately (transmitter)\n");
-    g_esp_now_connected = true;  // Master is the sender, no waiting
-#elif NODE_ROLE == SLAVE
-    servo_init();
-    actuator_init();
-    esp_now_init_comms();
-    failsafe_init();
-
-    // Load NVS PWM calibration trims and apply to servo
-    int16_t trim_off = (int16_t)nvm_read_u16(NVS_KEY_PWM_TRIM_OFF, NVS_DEFAULT_PWM_TRIM_OFF);
-    int16_t trim_on  = (int16_t)nvm_read_u16(NVS_KEY_PWM_TRIM_ON, NVS_DEFAULT_PWM_TRIM_ON);
-    servo_set_calibration(trim_off, trim_on);
-    servo_apply_pwm_calibration();
-
-    ets_printf("[BOOT] Slave waiting for first RF packet...\n");
-
-    // Slave identification: wait until first packet from master
-    // During this wait, keep all LEDs OFF except error LED (blinks after 2s)
-    {
-        unsigned long wait_start = millis();
-        unsigned long error_led_toggle = 0;
-        bool error_led_state = false;
-        bool error_led_started = false;
-        const unsigned long ERROR_BLINK_DELAY = 2000;
-
-        while (!g_esp_now_connected) {
-            // All non-error LEDs OFF during init/wait
-            digitalWrite(STATUS_LED_GPIO, LOW);
-            digitalWrite(CHOKE_STATUS_LED_GPIO, LOW);
-            digitalWrite(COMMS_LED_GPIO, LOW);
-            digitalWrite(ACTUATOR_UP_LED_GPIO, LOW);
-            digitalWrite(ACTUATOR_DOWN_LED_GPIO, LOW);
-
-            // Error LED: stay OFF for first 2s, then blink 1Hz
-            if (millis() - wait_start >= ERROR_BLINK_DELAY) {
-                error_led_started = true;
-            }
-            if (error_led_started) {
-                if (millis() - error_led_toggle >= 1000) {
-                    error_led_state = !error_led_state;
-                    digitalWrite(ERROR_LED_GPIO, error_led_state ? HIGH : LOW);
-                    error_led_toggle = millis();
-                }
-            } else {
-                digitalWrite(ERROR_LED_GPIO, LOW);
-            }
-
-            delay(100);
-
-            // Check for connection every 100ms
-            if (g_esp_now_connected) break;
-
-            // Log every 5s
-            static unsigned long last_log = 0;
-            if (millis() - last_log >= 5000) {
-                last_log = millis();
-                ets_printf("[BOOT] Still waiting for master... (%lus)\n", (millis() - wait_start) / 1000);
-            }
-        }
-        // Connected - ensure error LED is OFF
-        digitalWrite(ERROR_LED_GPIO, LOW);
-    }
-    ets_printf("[BOOT] ESP-NOW link established!\n");
+    master_setup();
+#else
+    slave_setup();
 #endif
+
+    supervision_init();
 }
 
 void loop()
 {
+    esp_task_wdt_reset();
+
 #if NODE_ROLE == MASTER
-    static unsigned long last_heartbeat = 0;
-    static unsigned long last_status = 0;
-    ChokeState state = read_switch_state();
-    ActuatorState act = read_actuator_state();
-
-    // ================================================================
-    // Error mode: link lost → all LEDs OFF except error LED (1 Hz blink)
-    // Uses hysteresis: once error mode activates, stay for at least 3s
-    // after reconnection to avoid rapid flickering.
-    // ================================================================
-    static bool error_mode_active = false;
-    static unsigned long error_mode_start = 0;
-    const unsigned long ERROR_MODE_CLEAR_MS = 3000;
-
-    bool link_down = (g_last_heartbeat_ack_time == 0 ||
-                      (millis() - g_last_heartbeat_ack_time) >= LINK_LOST_TIMEOUT_MS);
-
-    if (link_down) {
-        if (!error_mode_active) {
-            error_mode_active = true;
-            error_mode_start = millis();
-        }
-    } else {
-        if (error_mode_active) {
-            // Stay in error mode for at least 3s after reconnection
-            if (millis() - error_mode_start >= ERROR_MODE_CLEAR_MS) {
-                error_mode_active = false;
-            }
-        }
-    }
-
-    if (error_mode_active) {
-        // All non-error LEDs forced OFF
-        digitalWrite(STATUS_LED_GPIO, LOW);
-        digitalWrite(CHOKE_STATUS_LED_GPIO, LOW);
-        digitalWrite(COMMS_LED_GPIO, LOW);
-        digitalWrite(ACTUATOR_UP_LED_GPIO, LOW);
-        digitalWrite(ACTUATOR_DOWN_LED_GPIO, LOW);
-
-        // Error LED blinks at 1 Hz
-        static unsigned long error_led_last_toggle = 0;
-        static bool error_led_state = false;
-        if (millis() - error_led_last_toggle >= 1000) {
-            error_led_state = !error_led_state;
-            digitalWrite(ERROR_LED_GPIO, error_led_state ? HIGH : LOW);
-            error_led_last_toggle = millis();
-        }
-    } else {
-        // ================================================================
-        // Normal operation
-        // ================================================================
-        digitalWrite(STATUS_LED_GPIO, HIGH);
-        digitalWrite(ERROR_LED_GPIO, LOW);
-
-        // Choke status LED (GPIO 14 🔵): ON when last sent state is CHOKE_ON
-        digitalWrite(CHOKE_STATUS_LED_GPIO,
-                     (get_last_transmitted_state() == CHOKE_ON) ? HIGH : LOW);
-
-        // Actuator direction LEDs (GPIO 17, 18): show last commanded state
-        ActuatorState last_act = get_last_transmitted_actuator();
-        digitalWrite(ACTUATOR_UP_LED_GPIO, (last_act == ACTUATOR_UP) ? HIGH : LOW);
-        digitalWrite(ACTUATOR_DOWN_LED_GPIO, (last_act == ACTUATOR_DOWN) ? HIGH : LOW);
-
-        // Comms activity LED (GPIO 16 🟡): brief flash every Nth message (configurable)
-        {
-            static unsigned long comms_led_on_time = 0;
-            static unsigned int comms_counter = 0;
-            if (g_comms_activity) {
-                g_comms_activity = false;
-                if (++comms_counter >= COMMS_BLINK_EVERY_N) {
-                    comms_counter = 0;
-                    if (comms_led_on_time == 0) {
-                        digitalWrite(COMMS_LED_GPIO, HIGH);
-                        comms_led_on_time = millis();
-                    }
-                }
-            }
-            if (comms_led_on_time > 0 && millis() - comms_led_on_time >= 100) {
-                digitalWrite(COMMS_LED_GPIO, LOW);
-                comms_led_on_time = 0;
-            }
-        }
-    }
-
-    if (millis() - last_status >= 10000) {
-        bool linked = (g_last_heartbeat_ack_time > 0 &&
-                       (millis() - g_last_heartbeat_ack_time) < LINK_LOST_TIMEOUT_MS);
-        ets_printf("[STAT] choke=%d, act=%d, link=%d, last_tx=%lums ago\n", state, act, linked,
-                   g_last_tx_success_time ? (millis() - g_last_tx_success_time) : 0);
-        last_status = millis();
-    }
-
-    // Send on state change (choke or actuator), else heartbeat
-    bool choke_changed = state_has_changed(state);
-    bool act_changed = actuator_has_changed(act);
-
-    if (choke_changed || act_changed) {
-        if (choke_changed)
-            ets_printf("[EVENT] Choke switch -> %d\n", state);
-        if (act_changed)
-            ets_printf("[EVENT] Actuator -> %s\n",
-                       (act == ACTUATOR_UP) ? "UP" : (act == ACTUATOR_DOWN) ? "DOWN" : "STOP");
-        esp_now_send_burst(state, act);
-        last_heartbeat = millis();
-    } else if (millis() - last_heartbeat >= ESPNOW_HEARTBEAT_MS) {
-        esp_now_send_state(state, act);
-        last_heartbeat = millis();
-    }
-
-    delay(5);  // Small delay for loop stability
-#elif NODE_ROLE == SLAVE
-    static unsigned long last_status = 0;
-
-    failsafe_check();
-    failsafe_update_led();
-    // ================================================================
-    // Link down: failsafe tripped, or the RF link is not up. Both cases
-    // look identical — every LED OFF except the error LED, which is owned
-    // by failsafe_update_led() above. This matches the boot wait in setup().
-    // Snapshot failsafe_active once; it is written from the watchdog ISR.
-    // ================================================================
-    bool fs_active = failsafe_active;
-    bool link_down = fs_active || !g_esp_now_connected;
-
-    if (link_down) {
-        digitalWrite(STATUS_LED_GPIO, LOW);
-        digitalWrite(CHOKE_STATUS_LED_GPIO, LOW);
-        digitalWrite(COMMS_LED_GPIO, LOW);
-        digitalWrite(ACTUATOR_UP_LED_GPIO, LOW);
-        digitalWrite(ACTUATOR_DOWN_LED_GPIO, LOW);
-    } else {
-        // Status LED (GPIO 13 🟢): steady ON while the link is up
-        digitalWrite(STATUS_LED_GPIO, HIGH);
-
-        // Choke status LED (GPIO 14 🔵): ON when servo is at CHOKE_ON position
-        digitalWrite(CHOKE_STATUS_LED_GPIO,
-                     (current_servo_position == CHOKE_ON) ? HIGH : LOW);
-
-        // Actuator direction LEDs (GPIO 17, 18): based on last received command
-        uint8_t act_state = g_last_received_packet.actuator;
-        digitalWrite(ACTUATOR_UP_LED_GPIO, (act_state == ACTUATOR_UP) ? HIGH : LOW);
-        digitalWrite(ACTUATOR_DOWN_LED_GPIO, (act_state == ACTUATOR_DOWN) ? HIGH : LOW);
-
-        // Comms activity LED (GPIO 16 🟡): brief flash every Nth message (configurable)
-        {
-            static unsigned long comms_led_on_time = 0;
-            static unsigned int comms_counter = 0;
-            if (g_comms_activity) {
-                g_comms_activity = false;
-                if (++comms_counter >= COMMS_BLINK_EVERY_N) {
-                    comms_counter = 0;
-                    if (comms_led_on_time == 0) {
-                        digitalWrite(COMMS_LED_GPIO, HIGH);
-                        comms_led_on_time = millis();
-                    }
-                }
-            }
-            if (comms_led_on_time > 0 && millis() - comms_led_on_time >= 100) {
-                digitalWrite(COMMS_LED_GPIO, LOW);
-                comms_led_on_time = 0;
-            }
-        }
-    }
-
-    if (millis() - last_status >= 10000) {
-        ets_printf("[STAT] servo=%d, act=%d, failsafe=%d\n", current_servo_position,
-                   g_last_received_packet.actuator, failsafe_active);
-        last_status = millis();
-    }
-
-    // Send periodic heartbeat ACK to master (~1Hz)
-    static unsigned long last_ack = 0;
-    if (g_esp_now_connected && millis() - last_ack >= 1000) {
-        esp_now_send_heartbeat_ack();
-        last_ack = millis();
-    }
-
-    delay(10);
+    master_loop();
+    delay(MASTER_LOOP_PERIOD_MS);
+#else
+    slave_loop();
+    delay(SLAVE_LOOP_PERIOD_MS);
 #endif
 }

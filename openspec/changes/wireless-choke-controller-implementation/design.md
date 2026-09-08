@@ -1,150 +1,268 @@
 ## Context
 
-The project requires replacing mechanical control linkages with wireless actuation over 10–100m range. Two ESP32-C3 SuperMini nodes communicate via ESP-NOW protocol: a master node reads a 3-position selector switch and broadcasts state changes; a slave node receives commands and drives an SG90 servo with automatic failsafe on signal loss.
+Two ESP32-D0WD-V3 nodes communicate over ESP-NOW. A panel node reads an
+operator's choke toggle and a centre-off actuator switch; an engine-bay node
+drives a choke servo and a linear-actuator relay pair, and falls back to a
+safe state when commands stop arriving.
 
-**Current State:** Specification document (v1.0) complete with full hardware/software requirements. No firmware code exists; build environment not configured.
+**Current state:** Implemented at firmware v2.0.0, protocol v1. Both targets
+build clean under `-Wall -Wextra` and are flashed to hardware. The bench
+verification checklist has not been run.
 
 **Constraints:**
-- Compile-time node role selection (no runtime switching)
-- Unencrypted ESP-NOW (trusted RF environment only)
-- 2-second failsafe timeout must be enforced
-- Sub-300ms command latency required
-- 5V power supply with <2% voltage regulation
-- Servo position accuracy ±6° acceptable
 
-**Stakeholders:** Firmware developers (implement firmware), hardware engineers (validate power supply), test team (verification checklist), end users (cockpit simulator operation).
+- Compile-time role selection; no runtime switching
+- Unencrypted ESP-NOW; trusted RF environment only
+- A 2 s failsafe window must be enforced on the slave
+- Sub-300 ms command latency, dominated by servo travel rather than the link
+- Nothing on an ESP-NOW callback path may block
+- 5 V supply with the ESP32 brownout detector enabled
+
+**Stakeholders:** firmware (implementation), hardware (power supply, relay
+drive, pin assignment), test (bench checklist), operators.
 
 ## Goals / Non-Goals
 
 **Goals:**
 
-1. Establish PlatformIO build environment with master/slave dual-target compilation
-2. Implement interrupt-driven GPIO input handler with 20ms debounce and state machine
-3. Implement 50 Hz PWM servo control with 1000µs (0°) / 1500µs (90°) mapping
-4. Establish ESP-NOW wireless link at 50 Hz heartbeat with 4×retransmit on state change
-5. Implement 2-second watchdog failsafe (LOS detection → servo safe position)
-6. Provide NVS configuration storage (node role, MAC addresses, PWM trim, debug level)
-7. Deliver zero-warning clean build and pass all 10 pre-operation verification tests
+1. A failsafe that is trivial to reason about and cannot silently fail to arm
+2. Non-blocking loops on both nodes, with no actuation on a callback path
+3. A wire format that rejects corrupt frames and mismatched firmware
+4. A panel with exactly two visual modes, unambiguous at a glance
+5. Compile-time role separation strict enough that cross-role calls fail to
+   build
+6. One authoritative home for every pin and timing value
+7. Zero-warning builds under `-Wall -Wextra` on all four environments
 
 **Non-Goals:**
 
-- Encryption or authentication (acceptable for trusted environment)
-- Multi-slave support (single master↔slave pair only in v1.0)
-- OTA firmware updates (PlatformIO/USB flash only)
-- Real-time telemetry dashboard (logging to serial console sufficient)
-- Adaptive channel hopping or interference mitigation beyond channel selection
-- Servo position feedback (no analog ADC on servo horn in baseline)
+- Encryption or authentication (trusted environment assumption)
+- Multi-slave support; a single master/slave pair only
+- OTA updates
+- Servo position feedback
+- Replay enforcement (`message_id` is carried but not checked)
+- Runtime configuration beyond the two servo trims
 
 ## Decisions
 
-### **Decision 1: Compile-Time Node Role (MASTER vs SLAVE)**
+### Decision 1: Compile-time node role
 
-**Choice:** Use `#define NODE_ROLE` compile-time constant selected via PlatformIO build flag.
+**Choice:** `-D NODE_ROLE=MASTER|SLAVE` selects the role, and role-specific
+declarations sit behind `#if NODE_ROLE == ...` in their own headers.
 
-**Rationale:**
-- **Simplicity:** Avoids runtime NVS read on startup; conditional compilation reduces code size (~10% per target)
-- **Safety:** Prevents accidental role misconfiguration in field (cannot be changed by user without recompile)
-- **Alternatives Considered:**
-  - Runtime NVS selection: More flexible but adds 50ms startup latency + vulnerability to NVS corruption
-  - DIP switch: Requires additional GPIO + physical switch on board; complexity not justified for pairing
-- **Decision:** Compile-time define is acceptable; dual PlatformIO environments (`[env:master]` and `[env:slave]`) manage builds
+**Rationale:** The guard placement matters more than the flag. Putting it in
+the headers means calling into the wrong half of the firmware is a compile
+error. The earlier arrangement compiled both halves for both roles and
+provided silent no-op stubs for the inactive one, which turns a wiring
+mistake into a runtime mystery rather than a build failure.
 
-### **Decision 2: Bare-Metal vs FreeRTOS**
+**Alternatives:** runtime NVS role selection (adds a boot-time dependency on
+flash contents for a safety-relevant decision); DIP switch (extra GPIO, extra
+failure mode).
 
-**Choice:** Bare-metal Arduino-style main loop with interrupt service routines (no FreeRTOS).
+### Decision 2: Bare-metal Arduino loop, no custom tasks
 
-**Rationale:**
-- **Scope:** Two simple state machines (master GPIO polling, slave servo control); no multi-tasking contention
-- **Resource Overhead:** FreeRTOS adds ~50KB flash + context-switch latency; unnecessary for single-threaded control flow
-- **Timing Accuracy:** ISRs provide tighter control for 50 Hz heartbeat and 2s watchdog
-- **Alternatives Considered:**
-  - FreeRTOS with task-based design: More extensible (future OTA/web dashboard) but overengineered for v1.0
-  - Interrupt-only (no main loop): Impossible to implement debug logging/status
-- **Decision:** Bare-metal + ISRs optimal for baseline; can migrate to FreeRTOS in Phase 2 if needed
+**Choice:** Standard `setup()` / `loop()` on the Arduino loop task. No
+FreeRTOS tasks of our own.
 
-### **Decision 3: 50 Hz Heartbeat + Retransmit Strategy**
+**Rationale:** Two simple state machines with no contention. The concurrency
+that does exist is not ours to schedule — the ESP-NOW callbacks run on the
+WiFi task — and is handled by a spinlock-guarded mailbox rather than by
+adding tasks.
 
-**Choice:** 50 Hz periodic transmission (20ms interval); on state change: immediate transmit + 3 retransmits at 5ms spacing (total 15ms) then resume 50 Hz schedule.
+**Alternatives:** task-per-subsystem (overengineered here, and would need the
+same mailbox anyway).
 
-**Rationale:**
-- **Redundancy:** 4 packets over 15ms reduces single-packet loss from ~5% to ~0.0001% (if independent) → effective 0% loss in typical RF environment
-- **Bandwidth:** 50 Hz = 450 bytes/sec of ESP-NOW traffic; well below channel capacity; doesn't interfere with other 2.4 GHz devices
-- **Latency:** 20ms heartbeat + servo slew (~180ms for 0°→90°) = total ~200ms end-to-end; acceptable for aircraft simulator
-- **Alternatives Considered:**
-  - 10 Hz heartbeat: Would miss state changes; requires faster retransmit on change (same total traffic)
-  - 100 Hz heartbeat: Unnecessary; increases power consumption and RF congestion
-  - Slave ACK protocol: Increases latency and complexity; failsafe timeout handles packet loss adequately
-- **Decision:** 50 Hz heartbeat with 4× retransmit burst is optimal for this use case
+### Decision 3: No actuation on the ESP-NOW callback path
 
-### **Decision 4: 2-Second Failsafe Timeout**
+**Choice:** `on_received()` validates the frame, copies it into a single-slot
+mailbox under a `portMUX` spinlock, timestamps it, and returns. The loop
+drains the mailbox and actuates.
 
-**Choice:** Hardware watchdog timer (timerBegin/timerAlarmWrite) with 2000ms timeout; trigger: servo moves to CHOKE_OFF (0°) and LED blinks fast.
+**Rationale:** The receive callback runs on the WiFi task. The previous design
+called the servo routine directly from it, and that routine contained a
+200 ms `delay()` — stalling the WiFi task for 200 ms on every state change,
+which drops the very packets the system depends on. Keeping the callback to
+validate-and-post makes that class of bug structurally impossible.
 
-**Rationale:**
-- **Industry Standard:** 2s is common for safety-critical systems (gives pilot time to react in aircraft)
-- **RF Characteristics:** 2s >> typical RF recovery time (~50ms); accounts for antenna deadzone/obstacles
-- **Simplicity:** Single timer; no complex state machine
-- **Alternatives Considered:**
-  - 1s timeout: Too aggressive; normal RF dropout (furniture obstacle) would trigger failsafe; not user-friendly
-  - 5s timeout: Too long; delayed failsafe on prolonged LOS; unsafe for moving platforms
-  - Exponential backoff (adaptive timeout): Complex; difficult to tune; no evidence it's needed
-- **Decision:** Fixed 2s timeout is optimal; satisfies safety + usability trade-off
+A single slot is correct rather than a queue: this is state transfer, and the
+newest command supersedes any older one still waiting.
 
-### **Decision 5: PWM Frequency & Pulse Range**
+### Decision 4: Non-blocking debounce
 
-**Choice:** 50 Hz PWM (20ms period); 1000µs pulse = 0°, 1500µs pulse = 90° (standard RC servo range).
+**Choice:** Sample each input once per loop pass; accept a level once it has
+held for `DEBOUNCE_STABLE_MS` (20 ms).
 
-**Rationale:**
-- **Standard:** SG90 datasheet specifies 50 Hz; 1.0–2.0ms pulse width for 0°–180° travel
-- **ESP32-C3 LEDC:** Hardware PWM peripheral (LEDC) supports 50 Hz natively; minimal software overhead
-- **Accuracy:** 10-bit resolution → 20µs step granularity; sufficient for ±6° servo accuracy
-- **Alternatives Considered:**
-  - Software bit-bang PWM: Consumes CPU cycles; jitter risk; rejected
-  - Higher frequency (200 Hz): Unnecessary; servo internal controller already filters; increases power
-- **Decision:** 50 Hz with standard 1000–1500µs mapping; proven approach
+**Rationale:** The previous implementation busy-waited with `delay(1)` up to
+40 times per input, and read three inputs per pass — up to ~120 ms of the
+100 ms heartbeat budget spent sampling switches. The debounce window is
+unchanged; only the cost of applying it is.
 
-### **Decision 6: MAC Address Pairing Strategy**
+**Alternatives:** interrupt-driven with a debounce timer (more moving parts
+for a switch read that is already cheap at 5 ms resolution).
 
-**Choice:** Hardcode master/slave MAC addresses in firmware; flash with specific MAC pair after factory testing.
+### Decision 5: 10 Hz heartbeat with a non-blocking change burst
 
-**Rationale:**
-- **Security:** Hardcoded MACs prevent accidental RF interference from other devices; simple replay attack protection (message_id sequence counter)
-- **Simplicity:** No pairing UI, button combo, or NVS runtime changes needed
-- **Field Maintenance:** Requires recompile + reflash for pairing changes; acceptable for professional systems
-- **Alternatives Considered:**
-  - Runtime NVS pairing mode: More flexible; adds complexity + potential for mis-pairing
-  - Button-combo factory reset: Requires GPIO button + state machine; not in v1.0 scope
-- **Decision:** Hardcoded MAC addresses in firmware headers; NVS stores as backup for diagnostics
+**Choice:** 10 Hz steady-state command rate; on change, four frames at 5 ms
+spacing, queued and released from the loop rather than sent in a blocking
+burst. Each retransmit carries a fresh `message_id`.
 
-### **Decision 7: NVS Configuration Layout**
+**Rationale:** The failsafe window is 2 s; 10 Hz gives twenty heartbeats of
+margin, and the burst covers the case that actually matters — a single
+collision swallowing a state change. Sending the burst with `delay()` between
+frames would have blocked the loop for 20 ms, which is the same mistake as
+Decision 3 in a different place.
 
-**Choice:** Single namespace `choke_config` with keys: `node_role`, `master_mac`, `slave_mac`, `pwm_trim_off`, `pwm_trim_on`, `failsafe_timeout_ms`, `debug_level`.
+**Alternatives:** 50 Hz heartbeat (four times the RF traffic for no change in
+failsafe behaviour); slave-driven polling (adds latency to every command).
 
-**Rationale:**
-- **Simplicity:** Flat key-value store (no nested objects); avoids JSON parsing overhead
-- **Extensibility:** Easy to add new keys (e.g., servo stall current threshold in Phase 2)
-- **Defaults:** Hardware init function populates NVS with defaults if keys missing (first-boot safety)
-- **Alternatives Considered:**
-  - LittleFS file system: Overkill for small config; adds 100KB flash overhead
-  - Plain EEPROM: Limited write cycles (~100K); NVS provides wear leveling
-- **Decision:** NVS flat namespace is optimal for configuration management
+### Decision 6: Failsafe as derived state, not a timer
+
+**Choice:** `tripped == (time since last accepted frame >= FAILSAFE_TIMEOUT_MS)`,
+evaluated in the loop. Tripped at boot. Re-asserted every loop pass while
+active.
+
+**Rationale:** The earlier design armed a hardware timer whose ISR set a
+`volatile` flag that the loop then acted on — but the failsafe action needs
+loop context anyway, so the timer bought nothing while adding an ISR, a
+`volatile`, and a second source of truth that had to be kept in step with the
+link's own timestamp. Deriving the state from that timestamp removes the
+whole category.
+
+Starting tripped is deliberate: a slave that has never heard from the master
+is in exactly the position of one that has lost a working link, and should
+present identically.
+
+Re-asserting every pass rather than once on the edge means a command accepted
+immediately before the trip cannot leave an output energised.
+
+**Alternatives:** hardware timer + ISR (as above); trip only on the edge
+(leaves the race described).
+
+### Decision 7: Task watchdog for loop supervision
+
+**Choice:** ESP-IDF task watchdog over the loop task, 5 s, `panic = true`.
+Armed after the boot lamp test.
+
+**Rationale:** The failsafe covers a lost link. It does not cover a slave
+whose loop has stopped running — that slave holds its last commanded output
+indefinitely. The task watchdog closes that gap: a stalled loop reboots the
+board, and the reboot re-runs `setup()`, which parks the outputs safely.
+Failure to arm it is logged at ERROR rather than passing silently.
+
+### Decision 8: Versioned, CRC-protected wire format
+
+**Choice:** 13-byte packed frame: `version`, `kind`, `choke`, `actuator`,
+`message_id`, `uptime_ms`, `crc8` (CRC-8/SMBUS over the preceding 12 bytes).
+A `static_assert` pins the size.
+
+**Rationale:** The previous 10-byte frame was validated by enum range alone,
+so a corrupted frame whose bytes happened to land in range was indistinguish-
+able from a real command. The CRC closes that. The version field means a
+half-upgraded pair refuses to talk — visible as a rejection counter — rather
+than silently misreading fields. `kind` separates commands from acknowledge-
+ments independently of the MAC filter.
+
+**Trade-off:** both boards must be flashed together. They already were.
+
+**Not included:** `message_id` monotonicity is not enforced. It would add
+replay resistance and a packet-loss metric, but replay resistance is
+meaningless without authentication, and this is a trusted-environment system.
+Deferred rather than half-done.
+
+### Decision 9: Break-before-make relay control
+
+**Choice:** Always open both coils before energising either. On a direction
+reversal, hold both open for `RELAY_DEADTIME_MS` (50 ms) before closing the
+new contact. Ignore a repeat of the state already requested, including
+mid-changeover.
+
+**Rationale:** The relay pair forms a direction-reversing bridge; closing both
+is a short. A centre-off switch cannot physically produce UP→DOWN without
+passing through centre, but the 20 ms debounce can swallow a fast flip
+through centre, so the firmware must not rely on the switch's mechanics for
+this.
+
+The "ignore a repeat" rule is load-bearing: without it the 10 Hz heartbeat
+re-enters the changeover path every 100 ms and cancels its own dead time.
+
+### Decision 10: Two panel modes, one shared indicator module
+
+**Choice:** One `indicators` module drives all six LEDs on both roles from a
+small input struct. In fault, every LED is dark except a blinking red one;
+outside fault, red is dark. A fault is held on display for at least 3 s.
+
+**Rationale:** The LED logic was previously duplicated verbatim between the
+master and slave branches of `loop()`, which is how the two roles had drifted
+into blinking at different rates for the same condition. Two exclusive modes
+mean an operator never has to decide whether a lit red LED overrides a lit
+green one. The 3 s hold stops a link flapping at the edge of range from
+producing an unreadable strobe.
+
+Comms activity is counted rather than flagged so that a burst arriving
+between two updates is not collapsed into a single flash.
+
+### Decision 11: Config in headers, calibration in NVS
+
+**Choice:** Every pin, timing and peer MAC lives in `config.h`. NVS holds
+exactly two values: the per-unit servo trims.
+
+**Rationale:** The earlier NVS schema had seven keys, five of which no code
+read, and a 198-line generic accessor layer serving two `uint16` reads.
+Configuration that never varies between units belongs where a change shows up
+in a diff and gets reviewed. The trims are the only values that legitimately
+differ between two boards running identical firmware.
+
+Trimmed pulse widths are clamped to 500–2500 µs so that a corrupt stored
+value cannot command the servo past its travel.
+
+### Decision 12: Compile-time log levelling
+
+**Choice:** `-D LOG_LEVEL=...` fixes the level at build time; the debug
+environments raise it.
+
+**Rationale:** Suppressed calls and their format strings are removed from the
+binary rather than tested at runtime. The previous runtime level was a global
+that `setup()` immediately overrode to DEBUG, so the mechanism cost RAM and
+branches while providing no actual control.
+
+### Decision 13: Brownout detector enabled
+
+**Choice:** Leave the ESP32 brownout detector at its default. The previous
+firmware disabled it with a register write in `setup()`.
+
+**Rationale:** A board that browns out mid-command should reset, not continue
+driving relays from an undefined state. Reset-looping is a supply problem
+that should be visible and fixed, not suppressed. Documented in the
+troubleshooting guide so the symptom points at the cause.
+
+**Risk:** if the 5 V rail genuinely sags during WiFi transmit bursts, the
+boards will reset-loop where they previously did not. That is the intended
+trade.
 
 ## Risks / Trade-offs
 
 | Risk | Impact | Mitigation |
-|------|--------|-----------|
-| **RF Interference** (WiFi router on channel 6) | Packet loss >10%; failsafe triggers | Fixed channel 1; add external antenna (Phase 2); operate in controlled RF environment (baseline: trusted lab only) |
-| **Servo Stall Current** (mechanical jam) | 500mA draws regulator toward thermal shutdown | 2A regulator provides headroom; servo internal thermal cutoff at ~10s; firmware has no detection (acceptable: jams assumed rare) |
-| **Manufacturing Variance** (servo position offsets ±10°) | User must recalibrate each servo | ±20µs PWM trim constants adjustable in code; calibration procedure documented (Section 4.2 of spec); firmware supports NVS storage of trim values |
-| **Watchdog False Positive** (momentary RF dropout) | Servo returns to safe position; loss of momentary control | 2s timeout is conservative; brief dropouts common; servo recovers on next packet (user doesn't notice) |
-| **Clock Frequency Drift** (aging crystal) | Heartbeat timing drifts >2%; servo movement may lag | ESP32-C3 uses internal 40 MHz oscillator; ±2% spec is maintained over life; no compensation needed |
-| **Power Supply Sag** (servo draws 500mA) | Output voltage drops to 4.5V; servo torque reduced | LM7805 within spec at 4.5V min; servo still functional (reduced speed); system doesn't crash; automatic recovery when servo releases |
-| **Compile-Time Role Lock** (cannot change master↔slave in field) | If deploying to wrong hardware, must recompile | Acceptable trade-off for simplicity; professional deployment process includes firmware verification; Phase 2 can add runtime NVS toggle if needed |
-| **Unencrypted ESP-NOW** (RF eavesdropping) | Attacker learns servo commands; could replay | Acceptable for trusted environment assumption; `message_id` sequence counter mitigates exact replay; Phase 2 adds AES-128 encryption if needed |
+|---|---|---|
+| **Servo direction untested** — v2.0.0 corrected an inverted position table | Choke drives the wrong way; failsafe engages instead of releasing | Bench-verify item 4 of the checklist before operational use. This is the single highest-priority open item. |
+| **GPIO 5 is a strapping pin** | DOWN relay clicks on every reset and watchdog reboot | Documented in `config.h` and both docs; move the relay to a non-strapping GPIO if unacceptable |
+| **Brownout detector re-enabled** | A marginal 5 V rail now reset-loops | Troubleshooting entry points at the supply; fix the rail rather than the symptom |
+| **Assumed servo travel time** | A servo fighting a stiff linkage is reported settled while still moving | 200 ms is conservative for an unloaded SG90; position feedback is on the roadmap |
+| **No replay or authentication** | An in-range attacker can spoof the master and command the actuator | Trusted-environment assumption; ESP-NOW AES-128 is the additive fix if that stops holding |
+| **RF interference on channel 1** | Failsafe trips intermittently | Failsafe trip is the safe outcome; range and interference procedures are documented but not yet run |
+| **No stall detection** | A jammed actuator keeps a relay energised until the operator releases | The actuator's own limit switches are relied on; current sensing is on the roadmap |
+| **Compile-time role lock** | Flashing the wrong role to a board yields two healthy-looking nodes that never link | Pairing procedure identifies boards by MAC, not by COM port |
 
 ## Open Questions
 
-1. **External Antenna:** Will 10–100m range testing show need for external u.FL antenna? (Assumption: internal antenna sufficient for baseline; can add in Phase 2)
-2. **Servo Position Feedback:** Should Phase 2 add analog ADC feedback from servo horn position for verification? (Deferred; baseline assumes servo mechanical accuracy sufficient)
-3. **Multi-Slave Scaling:** If future use cases need 3+ servo channels, should design support parallel master→slave[1,2,3] or sequential multiplexing? (Out of scope for v1.0; Phase 2 decision)
-4. **Thread Protocol Migration:** Is WiFi + ESP-NOW acceptable long-term, or should Phase 3 migrate to Thread/802.15.4 for lower power? (Deferred; assess based on battery constraints when known)
+1. **Servo direction:** does `CHOKE_ON` engage the choke on the physical
+   linkage? Must be answered on hardware before operational use.
+2. **GPIO 5 relay click:** does it actually occur on this relay module, and
+   does it move the actuator far enough to matter?
+3. **Working range:** unmeasured. What distance does the link hold in the
+   real installation, with the enclosure and metalwork in place?
+4. **Trim entry:** `calibration_save()` has no caller. Is a serial command
+   interface warranted, or is reflashing with edited defaults sufficient?
+5. **Failsafe window:** is 2 s the right number for this actuator, or should
+   it be shorter now that the loop is non-blocking and the link is faster to
+   detect loss?

@@ -1,133 +1,136 @@
 ## ADDED Requirements
 
 ### Requirement: PlatformIO project structure
-The project SHALL use PlatformIO for build management. Project root SHALL contain platformio.ini file defining at minimum two environments: [env:master] and [env:slave], each with complete board, framework, and compiler configuration. Source code SHALL be organized in src/ directory with platform-agnostic C++ code; hardware-specific code shall use compile-time conditional compilation (#if NODE_ROLE).
+The project SHALL use PlatformIO. `platformio.ini` SHALL define four environments: `master`, `slave`, `master-debug` and `slave-debug`. Shared settings SHALL live in a common `[env]` section rather than being repeated per environment. Source SHALL live in `src/`.
 
-#### Scenario: PlatformIO environment selection
-- **WHEN** user runs "pio run -e master -t upload"
-- **THEN** system compiles firmware with -D NODE_ROLE=MASTER flag; uploads to connected ESP32-C3 via USB serial bootloader
+#### Scenario: Environment selection
+- **WHEN** the user runs `pio run -e master -t upload`
+- **THEN** the firmware is compiled with `-D NODE_ROLE=MASTER` and uploaded over the serial bootloader
 
-#### Scenario: Dual-target build
-- **WHEN** user runs "pio run -e slave -t upload" without modifying source code
-- **THEN** system rebuilds with -D NODE_ROLE=SLAVE flag; produces different binary with GPIO/ESP-NOW slave configuration
+#### Scenario: Shared settings are declared once
+- **WHEN** a common setting such as the monitor speed or a warning flag is changed
+- **THEN** it is edited in one place and applies to every environment
 
-### Requirement: ESP32-C3 board support
-The platformio.ini file SHALL specify board=esp32-c3-devkitm-1 (or compatible ESP32-C3 SuperMini). Platform SHALL be espressif32 version 6.10.0 or later. Framework SHALL be Arduino (esp-idf wrapper). Upload speed SHALL default to 460800 baud; monitor speed 115200 baud for serial console.
+### Requirement: Board and platform
+`platformio.ini` SHALL specify `board = esp32dev` (ESP32-D0WD-V3 DevKit), `platform = espressif32@7.1.0` and `framework = arduino`. Monitor speed SHALL be 115200 baud. The exception decoder monitor filter SHALL be enabled so that a crash backtrace is readable.
 
 #### Scenario: Board configuration
-- **WHEN** platformio.ini contains [env:master] with board=esp32-c3-devkitm-1
-- **THEN** PlatformIO recognizes ESP32-C3 board; loads correct pin definitions and peripheral mappings
+- **WHEN** a build is run
+- **THEN** PlatformIO resolves the ESP32 pin definitions and peripheral mappings for `esp32dev`
 
-#### Scenario: Serial upload
-- **WHEN** user connects ESP32-C3 via USB-C cable and runs "pio run -e master -t upload"
-- **THEN** PlatformIO auto-detects COM port; uploads firmware at 460800 baud; device reboots into new firmware
+#### Scenario: Crash backtrace is decoded
+- **WHEN** a board panics and prints a backtrace while the monitor is attached
+- **THEN** the addresses are resolved to function names and source lines
 
-### Requirement: Compiler flags and build optimization
-Build flags in platformio.ini SHALL include: -D NODE_ROLE=MASTER or -D NODE_ROLE=SLAVE (environment-specific). Additional flags: -Wall (enable all warnings), -Wno-unused-parameter (suppress common benign warnings), -O2 (optimization level 2 for code size/speed balance). Build SHALL complete with ZERO compiler warnings.
+### Requirement: Compile-time role selection
+Each environment SHALL define exactly one of `-D NODE_ROLE=MASTER` or `-D NODE_ROLE=SLAVE`. `config.h` SHALL fail the build if `NODE_ROLE` is undefined or is neither value.
 
-#### Scenario: Zero-warning compilation
-- **WHEN** firmware compiles for master or slave target
-- **THEN** compiler output contains "Compiling..." and "Linking..." messages; no warnings or errors; final message "Checking program size..."
+#### Scenario: Missing role rejected
+- **WHEN** a build is attempted without `NODE_ROLE` defined
+- **THEN** `#error "NODE_ROLE must be defined..."` fails the build immediately
 
-#### Scenario: Compiler warning as error
-- **WHEN** firmware code contains unused variable or missing return statement
-- **THEN** compiler warns/errors; build fails; developer must fix code
+#### Scenario: Invalid role rejected
+- **WHEN** `NODE_ROLE` is defined to a value that is neither `MASTER` nor `SLAVE`
+- **THEN** the build fails rather than silently compiling neither role's code
+
+### Requirement: Warning-clean builds
+Build flags SHALL include `-Wall` and `-Wextra`. All four environments SHALL compile with zero warnings.
+
+#### Scenario: Clean compilation
+- **WHEN** any of the four environments is built from clean
+- **THEN** no compiler warnings are emitted
+
+#### Scenario: Warnings are visible rather than suppressed
+- **WHEN** a change introduces an unused variable, a sign-comparison mismatch, or a format-string mismatch
+- **THEN** the warning appears, because only `-Wno-unused-parameter` is suppressed and the rest of `-Wall -Wextra` is active
+
+### Requirement: Compile-time log levelling
+The log level SHALL be fixed at build time via `-D LOG_LEVEL=...`. Release environments SHALL build at `LOG_LEVEL_INFO` and debug environments at `LOG_LEVEL_DEBUG`. Suppressed log calls and their format strings SHALL be eliminated from the binary.
+
+#### Scenario: Release build omits debug strings
+- **WHEN** the `slave` environment is built
+- **THEN** `LOGD` call sites and their format strings are absent from the binary
+
+#### Scenario: Debug build includes them
+- **WHEN** the `slave-debug` environment is built
+- **THEN** `LOGD` output appears on the serial monitor at runtime
+
+### Requirement: Optimisation level is documented rather than misstated
+`platformio.ini` SHALL NOT declare an optimisation flag that the build cannot honour. Because the espressif32 platform appends its own `-Os` after `build_flags`, and the `build_unflags` required to displace it also strips `-Os` from the framework sources at a cost of roughly 39 KB of flash, the optimisation level SHALL be left at the platform default and this SHALL be explained in a comment.
+
+#### Scenario: Configuration states the truth
+- **WHEN** a developer reads `platformio.ini`
+- **THEN** no `-O` flag is present that is silently overridden, and a comment explains why
+
+#### Scenario: Debug environments still differ meaningfully
+- **WHEN** a debug environment is built
+- **THEN** it differs from its release counterpart by debug symbols and log level, both of which do take effect
 
 ### Requirement: Library dependencies
-The firmware SHALL depend on: Arduino framework (built-in), esp-idf (built-in), no external third-party libraries in baseline. Serial debug uses Arduino Serial library (built-in). ESP-NOW uses esp-idf WiFi/ESP-NOW API (built-in). PWM (LEDC) uses esp-idf peripheral driver (built-in).
+The firmware SHALL depend only on the Arduino framework and ESP-IDF components provided by the platform. `lib_deps` SHALL be empty.
 
-#### Scenario: Minimal dependencies
-- **WHEN** platformio.ini is reviewed
-- **THEN** lib_deps section is empty or contains only Arduino/esp-idf (already in platform)
+#### Scenario: Build on a fresh clone
+- **WHEN** the repository is cloned and built for the first time
+- **THEN** the build completes without downloading third-party libraries
 
-#### Scenario: Build without external libraries
-- **WHEN** user runs "pio run -e master" on first clone of repository
-- **THEN** build completes without downloading additional libraries; all headers resolve to platform-provided code
+### Requirement: Source organisation and role guarding
+Source SHALL be organised as one module per responsibility, each `.cpp` paired with a `.h`. Role-specific declarations SHALL be guarded by `#if NODE_ROLE == ...` in their headers, not merely in their implementations. Role-specific modules SHALL NOT provide no-op stubs for the inactive role.
 
-### Requirement: Source code organization
-Firmware source code SHALL be organized in src/ directory with at least: main.cpp (entry point), gpio_master.cpp (master GPIO polling), servo_slave.cpp (slave PWM control), esp_now_comms.cpp (ESP-NOW initialization/packet handling), failsafe.cpp (watchdog timer), config.h (compile-time constants and NVS definitions), debug.h (logging macros). Each .cpp file SHALL have corresponding .h header with function declarations.
+#### Scenario: Modular layout
+- **WHEN** `src/` is listed
+- **THEN** it contains `config.h`, `protocol`, `link`, `inputs`, `outputs`, `failsafe`, `indicators`, `calibration`, `log.h` and `main.cpp`, each with a single stated responsibility
 
-#### Scenario: Modular build structure
-- **WHEN** developer reviews src/ directory listing
-- **THEN** files are logically organized; grep for NODE_ROLE shows conditional compilation in main.cpp routing to master/slave functions
+#### Scenario: Cross-role call fails to build
+- **WHEN** master-role code calls a slave-only function such as `outputs_command_choke()`
+- **THEN** compilation fails, rather than the call resolving to a stub that silently does nothing at runtime
 
 #### Scenario: Header guards
-- **WHEN** config.h is included multiple times
-- **THEN** #ifndef CONFIG_H / #define CONFIG_H / ... / #endif prevents double-definition errors
+- **WHEN** any header is included more than once in a translation unit
+- **THEN** its include guard prevents redefinition
 
-### Requirement: Build output and artifacts
-Build process SHALL generate: firmware.elf (executable), firmware.bin (FLASH image), firmware.map (symbol table). These artifacts SHALL be placed in .pio/build/<environment>/ directory. Size report SHALL be printed on successful build, showing FLASH used, RAM used, and remaining free space.
+### Requirement: Wire format size is enforced by the build
+`protocol.h` SHALL contain a `static_assert` fixing `sizeof(ControlPacket)`. A change to the structure that alters its on-wire size SHALL fail the build.
 
-#### Scenario: Build artifacts generation
-- **WHEN** master firmware compiles successfully
-- **THEN** .pio/build/master/firmware.elf and firmware.bin are created; size report shows "Sketch uses XXX bytes of FLASH (YY%)"
+#### Scenario: Size drift caught at compile time
+- **WHEN** a field is added, removed or reordered such that the packet is no longer 13 bytes
+- **THEN** the build fails with the assertion message, before any board can be flashed with a mismatched format
 
-#### Scenario: Binary size monitoring
-- **WHEN** developer compiles slave firmware
-- **THEN** size report shows total FLASH used <50% of 384KB (typical baseline ~100–150KB)
+### Requirement: Build artifacts and size reporting
+The build SHALL produce `firmware.elf`, `firmware.bin` and `firmware.map` under `.pio/build/<environment>/`, and SHALL print a flash and RAM usage report on success. `.pio/` SHALL be excluded from version control.
 
-### Requirement: Serial monitor integration
-PlatformIO serial monitor (pio device monitor) SHALL display USB serial output at 115200 baud, 8N1 format. Monitor SHALL auto-restart on board reset. Timestamps and log levels from firmware SHALL be displayed without corruption or buffering delays.
+#### Scenario: Artifacts produced
+- **WHEN** an environment builds successfully
+- **THEN** the binary and the size report are produced
 
-#### Scenario: Serial monitor connection
-- **WHEN** user runs "pio device monitor" after uploading firmware
-- **THEN** terminal connects to ESP32-C3 serial port; displays boot messages and real-time log output
+#### Scenario: Build output not tracked
+- **WHEN** `git status` is run after a build
+- **THEN** `.pio/` is ignored and only source and configuration appear
 
-#### Scenario: Log output format
-- **WHEN** firmware outputs "[INFO] Choke Controller v1.0"
-- **THEN** serial monitor displays line exactly as sent; no truncation or corruption
+### Requirement: Firmware and protocol versioning
+`config.h` SHALL define `FIRMWARE_VERSION` and `protocol.h` SHALL define `PROTOCOL_VERSION`. Both SHALL be printed in the boot banner alongside the node role.
 
-### Requirement: Debug build variant
-An optional debug build variant SHALL be available (e.g., [env:master-debug]) with optimization level -O0 (no optimization, larger binary, better debugging). Debug symbols (-g flag) SHALL be retained for GDB debugging support. Debug variant may produce larger binary (~200KB); only used during development.
+#### Scenario: Boot banner
+- **WHEN** either node boots
+- **THEN** the serial output includes the firmware version, the role, and the protocol version
 
-#### Scenario: Debug environment
-- **WHEN** user creates [env:master-debug] with build_flags = -O0 -g
-- **THEN** "pio run -e master-debug" compiles unoptimized binary with debug symbols
+#### Scenario: Protocol version discipline
+- **WHEN** the wire format changes
+- **THEN** `PROTOCOL_VERSION` is incremented and both boards are flashed together, so a half-upgraded pair refuses to interoperate rather than misreading fields
 
-#### Scenario: GDB debugging
-- **WHEN** developer connects debugger (e.g., pio debug)
-- **THEN** debug symbols allow stepping through code, setting breakpoints, inspecting variables
+### Requirement: Upload and role verification
+Boards SHALL be identified by MAC address before flashing, not by COM port assignment, which changes when boards are re-enumerated.
 
-### Requirement: Firmware versioning
-Firmware SHALL include a version string (e.g., "v1.0.0") defined in config.h as #define FIRMWARE_VERSION "1.0.0". This version SHALL be printed on startup: "[INFO] Choke Controller v1.0.0". Version SHALL be updated for each release to match source control tags (Git).
+#### Scenario: Board identified before flashing
+- **WHEN** preparing to flash
+- **THEN** `esptool.py --port COMn read_mac` is used to match each board against `MASTER_MAC` or `SLAVE_MAC` in `config.h`
 
-#### Scenario: Version printing on boot
-- **WHEN** master firmware boots
-- **THEN** serial output includes "[INFO] Choke Controller v1.0"
+#### Scenario: Mis-flashed roles are diagnosable
+- **WHEN** each board has been flashed with the other's role
+- **THEN** both boot cleanly and neither links, and the boot-logged MACs identify the mistake
 
-#### Scenario: Version tracking
-- **WHEN** new features added, version incremented to 1.1.0 and tagged in Git
-- **THEN** compiled firmware reflects new version string; traceability is maintained
+### Requirement: Clean rebuild
+`pio run -t clean` followed by a build SHALL recompile from source with no stale artifacts.
 
-### Requirement: Clean build process
-The command "pio run -e master -t clean && pio run -e master" SHALL remove all build artifacts and recompile from scratch. No stale object files or caches shall cause hidden build failures. Git repository SHALL include .gitignore to exclude .pio/ and build directories from version control.
-
-#### Scenario: Clean rebuild
-- **WHEN** user runs "pio run -e master -t clean && pio run -e master"
-- **THEN** all .pio/ artifacts are removed; build starts from fresh source files
-
-#### Scenario: Git ignoring build artifacts
-- **WHEN** .pio/ directory contains build files
-- **THEN** git status ignores .pio/; only source code and platformio.ini are tracked
-
-### Requirement: Firmware upload verification
-After upload completes, the device SHALL auto-reboot. Serial monitor (if running) SHALL display boot messages confirming successful startup. If upload fails (invalid COM port, board disconnected), PlatformIO SHALL report error with clear diagnostic message.
-
-#### Scenario: Successful upload
-- **WHEN** user runs "pio run -e master -t upload" with board connected
-- **THEN** upload completes; ESP32-C3 reboots; serial monitor (if open) shows "[INFO] Choke Controller v1.0"
-
-#### Scenario: Upload failure
-- **WHEN** user attempts upload with board disconnected
-- **THEN** esptool reports "Failed to connect" error; build/upload process halts
-
-### Requirement: Documentation and README
-Project root SHALL include README.md with: (1) project overview, (2) build instructions ("pio run -e master -t upload"), (3) serial monitor access ("pio device monitor"), (4) pin mapping reference (GPIO 2/3/4 for master, GPIO 5 for slave), (5) troubleshooting (common build errors, serial port issues). README SHALL be kept up-to-date as code evolves.
-
-#### Scenario: Build instruction clarity
-- **WHEN** new developer clones repository and reads README.md
-- **THEN** instructions are clear and sufficient to build and flash both master and slave firmware without additional help
-
-#### Scenario: Pin mapping reference
-- **WHEN** README shows GPIO pin assignments
-- **THEN** hardware integrator can wire components correctly without needing to grep source code
+#### Scenario: Clean rebuild succeeds
+- **WHEN** the user runs a clean followed by a build of all environments
+- **THEN** every environment compiles from scratch with zero warnings

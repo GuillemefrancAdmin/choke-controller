@@ -1,81 +1,116 @@
 ## ADDED Requirements
 
 ### Requirement: ESP-NOW network initialization
-The system SHALL initialize WiFi in Station mode (WIFI_STA) on fixed channel 1 (2.412 GHz) with modem sleep disabled. The master and slave nodes SHALL establish a peer-to-peer MAC-layer connection and exchange ControlPacket messages with zero authentication or encryption.
+The system SHALL initialize WiFi in station mode (`WIFI_STA`) with modem sleep disabled, pin itself to `ESPNOW_CHANNEL` (channel 1, 2.412 GHz) via `esp_wifi_set_channel()`, and register the paired peer on the STA interface with encryption disabled. Both nodes SHALL pin the channel explicitly rather than inheriting whatever channel a previous association left behind.
 
 #### Scenario: Network startup
-- **WHEN** master and slave nodes power on
-- **THEN** both initialize WiFi STA mode within 100ms and enter transmission/reception ready state
+- **WHEN** a node powers on and `link_init()` runs
+- **THEN** WiFi enters STA mode, the channel is pinned to 1, the peer is registered, and the node's own MAC and its peer's MAC are logged
+
+#### Scenario: Initialization failure is reported
+- **WHEN** `esp_now_init()` or `esp_now_add_peer()` fails
+- **THEN** the failure is logged at ERROR level and `link_init()` returns false rather than continuing silently
 
 ### Requirement: ControlPacket structure and encoding
-The system SHALL transmit control state using a 9-byte packed C structure containing: (1) uint8_t state (0=OFF, 1=ON, 2=STANDBY), (2) uint32_t message_id (sequence counter, incremented per packet), (3) uint32_t uptime_ms (sender system uptime). All fields SHALL use little-endian encoding.
+The system SHALL exchange control state as a 13-byte packed structure, little-endian, containing in order: `version` (uint8), `kind` (uint8), `choke` (uint8), `actuator` (uint8), `message_id` (uint32), `uptime_ms` (uint32), `crc8` (uint8). The build SHALL fail if this structure is ever not 13 bytes.
 
-#### Scenario: Packet structure validation
-- **WHEN** master transmits a ControlPacket
-- **THEN** slave receives exactly 9 bytes with valid state enum (0–2), incremented message_id, and current uptime
+#### Scenario: Packet size is enforced at compile time
+- **WHEN** a field is added, removed or reordered such that the structure is no longer 13 bytes
+- **THEN** the `static_assert` in `protocol.h` fails the build
+
+#### Scenario: Packet construction
+- **WHEN** a node calls `protocol_build()`
+- **THEN** `version` is set to `PROTOCOL_VERSION`, `uptime_ms` to the current `millis()`, and `crc8` to the CRC-8/SMBUS of the preceding 12 bytes
+
+### Requirement: Frame acceptance rules
+A received frame SHALL be acted on only if all of the following hold: the source MAC equals the configured peer, the length is exactly 13 bytes, the CRC-8 matches, `version` equals `PROTOCOL_VERSION`, `kind` equals the kind this node expects, and `choke` and `actuator` are within their enum ranges. A frame failing any check after the MAC filter SHALL increment a rejection counter and SHALL NOT be acted on.
+
+#### Scenario: Valid command accepted
+- **WHEN** the slave receives a 13-byte frame from the master MAC with a correct CRC, `version` 1, `kind` `PKT_COMMAND`, and in-range fields
+- **THEN** the frame is placed in the mailbox, the receive timestamp is updated, and the loop applies it
+
+#### Scenario: Corrupt frame rejected
+- **WHEN** a frame arrives from the paired MAC whose CRC does not match its contents
+- **THEN** the rejection counter increments, the receive timestamp is NOT updated, and no output changes
+
+#### Scenario: Protocol version mismatch rejected
+- **WHEN** a frame arrives carrying a `version` other than `PROTOCOL_VERSION`
+- **THEN** the frame is rejected and counted, so a half-upgraded pair fails visibly rather than misreading fields
+
+#### Scenario: Wrong-direction frame rejected
+- **WHEN** a node receives a frame whose `kind` is the one it transmits rather than the one it expects
+- **THEN** the frame is rejected and counted
+
+#### Scenario: Non-peer frame ignored
+- **WHEN** a frame arrives from any MAC other than the configured peer
+- **THEN** it is discarded without being counted as a rejection, since it was never addressed to this pairing
+
+### Requirement: Receive callback performs no actuation
+The ESP-NOW receive callback runs on the WiFi task. It SHALL validate the frame, copy it into a single-slot mailbox under a spinlock, record the receive timestamp, and return. It SHALL NOT drive any output, call any blocking function, or invoke any delay.
+
+#### Scenario: Callback remains non-blocking
+- **WHEN** a command frame arrives that changes the choke state
+- **THEN** the callback stores it and returns; the servo is driven later from the main loop
+
+#### Scenario: Newest command supersedes an undrained one
+- **WHEN** two command frames arrive between two passes of the main loop
+- **THEN** the loop applies only the newer of the two, since this is state transfer rather than a message queue
 
 ### Requirement: Master transmission schedule
-The master SHALL transmit ControlPacket at 50 Hz (every 20ms) as a heartbeat when switch state is unchanged. On state change, the master SHALL transmit immediately, then retransmit 3 additional times at 5ms intervals (0ms, 5ms, 10ms, 15ms burst), then resume 50 Hz schedule.
+The master SHALL transmit a `PKT_COMMAND` frame every `ESPNOW_HEARTBEAT_MS` (100 ms) while its switch state is unchanged. On a change it SHALL transmit immediately and queue `ESPNOW_BURST_COUNT - 1` retransmits released at `ESPNOW_BURST_GAP_MS` (5 ms) spacing. The burst SHALL be released from the main loop and SHALL NOT block it.
 
-#### Scenario: Idle heartbeat transmission
-- **WHEN** switch position remains in CHOKE_OFF state for 100ms
-- **THEN** master transmits 5 packets total (one every 20ms) with message_id incrementing sequentially
+#### Scenario: Idle heartbeat
+- **WHEN** the switches are untouched for one second
+- **THEN** the master transmits approximately ten command frames with sequentially incrementing `message_id`
 
-#### Scenario: State change with retransmit burst
-- **WHEN** user changes switch from CHOKE_OFF to CHOKE_ON
-- **THEN** master transmits 4 packets within 15ms window (0ms + 5ms + 10ms + 15ms) with new state, then resumes 50 Hz schedule
+#### Scenario: State change burst
+- **WHEN** the operator moves the choke toggle
+- **THEN** the master transmits four frames carrying the new state over roughly 15 ms, without the main loop stalling
 
-### Requirement: Slave reception and state update
-The slave SHALL receive ControlPacket from master, validate packet length (9 bytes) and state enum (0–2), and immediately update its servo_target_state variable. Invalid packets SHALL be logged but ignored; servo position remains unchanged.
+#### Scenario: Change during an in-flight burst
+- **WHEN** the switch changes again while retransmits are still queued
+- **THEN** the queued burst is replaced by a new burst carrying the newer state
 
-#### Scenario: Valid packet reception
-- **WHEN** slave receives a 9-byte ControlPacket with state=1 (CHOKE_ON)
-- **THEN** slave updates servo_target_state to 1 and schedules PWM change within next 5ms
+### Requirement: Slave acknowledgement
+The slave SHALL transmit a `PKT_ACK` frame every `ESPNOW_ACK_INTERVAL_MS` (1000 ms) carrying its settled choke position and applied actuator state. It SHALL withhold acknowledgements while its failsafe is tripped.
 
-#### Scenario: Invalid packet rejection
-- **WHEN** slave receives a malformed packet (length ≠ 9 bytes or state > 2)
-- **THEN** slave logs error event, ignores packet, maintains current servo position
+#### Scenario: Acknowledgement while under command
+- **WHEN** the slave is receiving commands normally
+- **THEN** it transmits one acknowledgement per second, and the master reports the link as up
 
-### Requirement: Sequence counter for loss detection
-The system SHALL track message_id in ControlPacket as an incremental counter (range 0x00000000–0xFFFFFFFF, wraps to 0). The slave SHALL log packet loss events when received message_id is not exactly (last_id + 1). Wraparound sequences (e.g., 0xFFFFFFFF → 0x00000000) SHALL be handled correctly.
+#### Scenario: Acknowledgement withheld in failsafe
+- **WHEN** the slave's failsafe is tripped
+- **THEN** it sends no acknowledgements, so the master reports the link as down whenever the slave is not actually under command
 
-#### Scenario: Normal sequence progression
-- **WHEN** slave receives 5 consecutive packets with message_id values: 100, 101, 102, 103, 104
-- **THEN** slave recognizes valid sequence with zero packet loss
+### Requirement: Link liveness from a single timestamp
+Both nodes SHALL express liveness as the elapsed time since the last accepted frame, exposed by `link_since_last_rx()`, returning `UINT32_MAX` before any frame has been accepted. The master SHALL compare it against `LINK_TIMEOUT_MS` (5 s) and the slave against `FAILSAFE_TIMEOUT_MS` (2 s). There SHALL be no second timer tracking the same condition.
 
-#### Scenario: Packet loss detection
-- **WHEN** slave receives packets with message_id: 100, 102, 104 (missing 101, 103)
-- **THEN** slave logs "2 packets lost" event but continues operation (servo holds last target state)
+#### Scenario: Slave trips before the master reports a fault
+- **WHEN** the link is interrupted
+- **THEN** the slave's outputs go safe at 2 s and the master's panel shows a fault at 5 s, so a panel fault always reports a condition the slave has already acted on
 
-#### Scenario: Sequence counter wraparound
-- **WHEN** slave receives packet with message_id=0xFFFFFFFF followed by message_id=0x00000000
-- **THEN** slave recognizes valid wraparound and logs no packet loss
+#### Scenario: No frame yet received
+- **WHEN** a node has never accepted a frame since boot
+- **THEN** `link_since_last_rx()` reports `UINT32_MAX` and the node presents as link-down
 
 ### Requirement: MAC address pairing
-The master SHALL be compiled with hardcoded slave MAC address; the slave SHALL be compiled with hardcoded master MAC address. The master SHALL only transmit to its configured slave MAC; the slave SHALL only accept packets from its configured master MAC. MAC addresses SHALL be stored in NVS for diagnostics.
+Peer MAC addresses SHALL be compile-time constants in `config.h` (`MASTER_MAC`, `SLAVE_MAC`). Each node SHALL transmit only to its peer and accept only from its peer. Each node SHALL log its own MAC at boot so a board can be identified without disassembly.
 
-#### Scenario: MAC address matching
-- **WHEN** master (MAC AA:BB:CC:DD:EE:FF) transmits to slave (MAC 01:02:03:04:05:06)
-- **THEN** slave receives packet (master MAC is configured in slave firmware)
+#### Scenario: Correct pairing
+- **WHEN** both boards are flashed with roles matching their actual MACs
+- **THEN** frames are exchanged and both nodes report the link as up
 
-#### Scenario: MAC address mismatch rejection
-- **WHEN** a third device (MAC XX:XX:XX:XX:XX:XX) transmits a ControlPacket
-- **THEN** slave ignores packet (source MAC does not match configured master MAC)
+#### Scenario: Roles flashed to the wrong boards
+- **WHEN** each board is flashed with the role belonging to the other
+- **THEN** both boot cleanly, both blink correctly, and neither ever links — identified by comparing the boot-logged MACs against `config.h`
 
-### Requirement: RF range and link quality
-The system SHALL maintain reliable communication (≥95% packet success rate) at 10m line-of-sight, ≥90% at 50m LoS, and ≥85% at 100m LoS in open field with no RF interference. RF signal quality is not measured; packet loss is accepted as the primary indicator.
+### Requirement: Rejection counter reporting
+Each node SHALL count frames received from its paired peer that failed validation, and SHALL report the running total in its periodic status line.
 
-#### Scenario: 10-meter range test
-- **WHEN** master and slave are positioned 10m apart in open field
-- **THEN** 100 consecutive state-change commands result in <5% packet loss (≥95% received)
+#### Scenario: Healthy link
+- **WHEN** the link is operating normally at close range
+- **THEN** the status line reports `rejected=0`
 
-#### Scenario: 50-meter range test
-- **WHEN** master and slave are positioned 50m apart in open field
-- **THEN** 100 consecutive state-change commands result in <10% packet loss (≥90% received)
-
-### Requirement: Transmit power and power settings
-The master and slave SHALL transmit at maximum power (20 dBm) permitted by regional regulations. WiFi modem sleep SHALL be disabled (esp_wifi_set_ps(WIFI_PS_NONE)) to maintain constant RF presence and minimize latency.
-
-#### Scenario: Modem sleep disabled
-- **WHEN** system initializes WiFi stack
-- **THEN** WiFi power save mode is set to WIFI_PS_NONE; modem remains active at all times
+#### Scenario: Mismatched firmware
+- **WHEN** the two boards run different `PROTOCOL_VERSION` values
+- **THEN** the rejection counter climbs steadily while the link never comes up, distinguishing this from a range or pairing problem
