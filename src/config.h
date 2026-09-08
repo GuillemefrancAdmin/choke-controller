@@ -44,6 +44,8 @@
 
 // Comms activity LED (GPIO 16 🟡): toggles on each TX/RX event
 #define COMMS_LED_GPIO          16
+// Comms LED blink rate: 1 = every packet, 5 = every 5th packet, 10 = every 10th packet
+#define COMMS_BLINK_EVERY_N     5
 
 // Direction indicator LEDs (for linear actuator)
 #define ACTUATOR_UP_LED_GPIO    17    // ON when actuator moving UP

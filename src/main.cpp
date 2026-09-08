@@ -103,21 +103,50 @@ void setup()
     ets_printf("[BOOT] Slave waiting for first RF packet...\n");
 
     // Slave identification: wait until first packet from master
-    while (!g_esp_now_connected) {
-        for (int i = 0; i < 5; i++) {
-            // Blink status (🟢) + comms (🟡) together while waiting
-            digitalWrite(STATUS_LED_GPIO, HIGH);
-            digitalWrite(COMMS_LED_GPIO, HIGH);
-            delay(500);
+    // During this wait, keep all LEDs OFF except error LED (blinks after 2s)
+    {
+        unsigned long wait_start = millis();
+        unsigned long error_led_toggle = 0;
+        bool error_led_state = false;
+        bool error_led_started = false;
+        const unsigned long ERROR_BLINK_DELAY = 2000;
+
+        while (!g_esp_now_connected) {
+            // All non-error LEDs OFF during init/wait
             digitalWrite(STATUS_LED_GPIO, LOW);
+            digitalWrite(CHOKE_STATUS_LED_GPIO, LOW);
             digitalWrite(COMMS_LED_GPIO, LOW);
-            delay(500);
+            digitalWrite(ACTUATOR_UP_LED_GPIO, LOW);
+            digitalWrite(ACTUATOR_DOWN_LED_GPIO, LOW);
+
+            // Error LED: stay OFF for first 2s, then blink 1Hz
+            if (millis() - wait_start >= ERROR_BLINK_DELAY) {
+                error_led_started = true;
+            }
+            if (error_led_started) {
+                if (millis() - error_led_toggle >= 1000) {
+                    error_led_state = !error_led_state;
+                    digitalWrite(ERROR_LED_GPIO, error_led_state ? HIGH : LOW);
+                    error_led_toggle = millis();
+                }
+            } else {
+                digitalWrite(ERROR_LED_GPIO, LOW);
+            }
+
+            delay(100);
+
+            // Check for connection every 100ms
             if (g_esp_now_connected) break;
+
+            // Log every 5s
+            static unsigned long last_log = 0;
+            if (millis() - last_log >= 5000) {
+                last_log = millis();
+                ets_printf("[BOOT] Still waiting for master... (%lus)\n", (millis() - wait_start) / 1000);
+            }
         }
-        if (!g_esp_now_connected) {
-            delay(1000);
-            ets_printf("[BOOT] Still waiting for master...\n");
-        }
+        // Connected - ensure error LED is OFF
+        digitalWrite(ERROR_LED_GPIO, LOW);
     }
     ets_printf("[BOOT] ESP-NOW link established!\n");
 #endif
@@ -131,70 +160,82 @@ void loop()
     ChokeState state = read_switch_state();
     ActuatorState act = read_actuator_state();
 
-    // Status LED (GPIO 13 🟢): steady ON when linked, slow blink with comms during init
-    // Comms LED (GPIO 16 🟡): brief flash per TX when linked, slow blink with status during init
-    {
-        static unsigned long status_led_last_toggle = 0;
-        static bool status_led_state = false;
-        bool is_linked = (g_last_heartbeat_ack_time > 0 &&
-                          (millis() - g_last_heartbeat_ack_time) < LINK_LOST_TIMEOUT_MS);
+    // ================================================================
+    // Error mode: link lost → all LEDs OFF except error LED (1 Hz blink)
+    // Uses hysteresis: once error mode activates, stay for at least 3s
+    // after reconnection to avoid rapid flickering.
+    // ================================================================
+    static bool error_mode_active = false;
+    static unsigned long error_mode_start = 0;
+    const unsigned long ERROR_MODE_CLEAR_MS = 3000;
 
-        if (is_linked) {
-            digitalWrite(STATUS_LED_GPIO, HIGH);
-            // Normal comms flash (handled below)
-        } else {
-            // Init phase: status + comms slow blink together (500ms)
-            if (millis() - status_led_last_toggle >= 500) {
-                status_led_state = !status_led_state;
-                digitalWrite(STATUS_LED_GPIO, status_led_state ? HIGH : LOW);
-                digitalWrite(COMMS_LED_GPIO, status_led_state ? HIGH : LOW);
-                status_led_last_toggle = millis();
+    bool link_down = (g_last_heartbeat_ack_time == 0 ||
+                      (millis() - g_last_heartbeat_ack_time) >= LINK_LOST_TIMEOUT_MS);
+
+    if (link_down) {
+        if (!error_mode_active) {
+            error_mode_active = true;
+            error_mode_start = millis();
+        }
+    } else {
+        if (error_mode_active) {
+            // Stay in error mode for at least 3s after reconnection
+            if (millis() - error_mode_start >= ERROR_MODE_CLEAR_MS) {
+                error_mode_active = false;
             }
         }
     }
 
-    // Choke status LED (GPIO 14 🔵): ON when last sent state is CHOKE_ON
-    digitalWrite(CHOKE_STATUS_LED_GPIO,
-                 (get_last_transmitted_state() == CHOKE_ON) ? HIGH : LOW);
+    if (error_mode_active) {
+        // All non-error LEDs forced OFF
+        digitalWrite(STATUS_LED_GPIO, LOW);
+        digitalWrite(CHOKE_STATUS_LED_GPIO, LOW);
+        digitalWrite(COMMS_LED_GPIO, LOW);
+        digitalWrite(ACTUATOR_UP_LED_GPIO, LOW);
+        digitalWrite(ACTUATOR_DOWN_LED_GPIO, LOW);
 
-    // Error LED (GPIO 15 🔴): slow blink when link is lost
-    {
+        // Error LED blinks at 1 Hz
         static unsigned long error_led_last_toggle = 0;
         static bool error_led_state = false;
-        bool has_error = (g_last_heartbeat_ack_time == 0 ||
-                          (millis() - g_last_heartbeat_ack_time) >= LINK_LOST_TIMEOUT_MS);
+        if (millis() - error_led_last_toggle >= 1000) {
+            error_led_state = !error_led_state;
+            digitalWrite(ERROR_LED_GPIO, error_led_state ? HIGH : LOW);
+            error_led_last_toggle = millis();
+        }
+    } else {
+        // ================================================================
+        // Normal operation
+        // ================================================================
+        digitalWrite(STATUS_LED_GPIO, HIGH);
+        digitalWrite(ERROR_LED_GPIO, LOW);
 
-        if (has_error) {
-            if (millis() - error_led_last_toggle >= 1000) {
-                error_led_state = !error_led_state;
-                digitalWrite(ERROR_LED_GPIO, error_led_state ? HIGH : LOW);
-                error_led_last_toggle = millis();
+        // Choke status LED (GPIO 14 🔵): ON when last sent state is CHOKE_ON
+        digitalWrite(CHOKE_STATUS_LED_GPIO,
+                     (get_last_transmitted_state() == CHOKE_ON) ? HIGH : LOW);
+
+        // Actuator direction LEDs (GPIO 17, 18): show last commanded state
+        ActuatorState last_act = get_last_transmitted_actuator();
+        digitalWrite(ACTUATOR_UP_LED_GPIO, (last_act == ACTUATOR_UP) ? HIGH : LOW);
+        digitalWrite(ACTUATOR_DOWN_LED_GPIO, (last_act == ACTUATOR_DOWN) ? HIGH : LOW);
+
+        // Comms activity LED (GPIO 16 🟡): brief flash every Nth message (configurable)
+        {
+            static unsigned long comms_led_on_time = 0;
+            static unsigned int comms_counter = 0;
+            if (g_comms_activity) {
+                g_comms_activity = false;
+                if (++comms_counter >= COMMS_BLINK_EVERY_N) {
+                    comms_counter = 0;
+                    if (comms_led_on_time == 0) {
+                        digitalWrite(COMMS_LED_GPIO, HIGH);
+                        comms_led_on_time = millis();
+                    }
+                }
             }
-        } else {
-            digitalWrite(ERROR_LED_GPIO, LOW);
-            error_led_state = false;
-        }
-    }
-
-    // Actuator direction LEDs (GPIO 17, 18): show last commanded state
-    ActuatorState last_act = get_last_transmitted_actuator();
-    digitalWrite(ACTUATOR_UP_LED_GPIO, (last_act == ACTUATOR_UP) ? HIGH : LOW);
-    digitalWrite(ACTUATOR_DOWN_LED_GPIO, (last_act == ACTUATOR_DOWN) ? HIGH : LOW);
-
-    // Comms activity LED (GPIO 16 🟡): brief flash (30ms) on each TX event (only when linked)
-    {
-        static unsigned long comms_led_on_time = 0;
-        bool is_linked = (g_last_heartbeat_ack_time > 0 &&
-                          (millis() - g_last_heartbeat_ack_time) < LINK_LOST_TIMEOUT_MS);
-        if (is_linked && g_comms_activity && comms_led_on_time == 0) {
-            g_comms_activity = false;
-            digitalWrite(COMMS_LED_GPIO, HIGH);
-            comms_led_on_time = millis();
-        }
-        g_comms_activity = false;  // Clear flag regardless
-        if (comms_led_on_time > 0 && millis() - comms_led_on_time >= 30) {
-            digitalWrite(COMMS_LED_GPIO, LOW);
-            comms_led_on_time = 0;
+            if (comms_led_on_time > 0 && millis() - comms_led_on_time >= 100) {
+                digitalWrite(COMMS_LED_GPIO, LOW);
+                comms_led_on_time = 0;
+            }
         }
     }
 
@@ -230,46 +271,65 @@ void loop()
     failsafe_check();
     failsafe_update_led();
 
-    // Status LED (GPIO 13 🟢): steady ON when linked, slow blink with comms during init
-    // Comms LED (GPIO 16 🟡): brief flash per RX when linked, slow blink with status during init
-    {
-        static unsigned long status_led_last_toggle = 0;
-        static bool status_led_state = false;
-        if (g_esp_now_connected) {
-            digitalWrite(STATUS_LED_GPIO, HIGH);
-            // Normal comms flash (handled below)
-        } else {
-            // Init phase: status + comms slow blink together (500ms)
-            if (millis() - status_led_last_toggle >= 500) {
-                status_led_state = !status_led_state;
-                digitalWrite(STATUS_LED_GPIO, status_led_state ? HIGH : LOW);
-                digitalWrite(COMMS_LED_GPIO, status_led_state ? HIGH : LOW);
-                status_led_last_toggle = millis();
+    // ================================================================
+    // Failsafe mode: all LEDs OFF except error LED (handled above)
+    // Use snapshot to prevent ISR race condition.
+    // ================================================================
+    bool fs_active = failsafe_active;  // snapshot once
+
+    if (fs_active) {
+        digitalWrite(STATUS_LED_GPIO, LOW);
+        digitalWrite(CHOKE_STATUS_LED_GPIO, LOW);
+        digitalWrite(COMMS_LED_GPIO, LOW);
+        digitalWrite(ACTUATOR_UP_LED_GPIO, LOW);
+        digitalWrite(ACTUATOR_DOWN_LED_GPIO, LOW);
+    } else {
+        // Status LED (GPIO 13 🟢): steady ON when linked, slow blink with comms during init
+        // Comms LED (GPIO 16 🟡): brief flash per RX when linked, slow blink with status during init
+        {
+            static unsigned long status_led_last_toggle = 0;
+            static bool status_led_state = false;
+            if (g_esp_now_connected) {
+                digitalWrite(STATUS_LED_GPIO, HIGH);
+                // Normal comms flash (handled below)
+            } else {
+                // Init phase: status + comms slow blink together (500ms)
+                if (millis() - status_led_last_toggle >= 500) {
+                    status_led_state = !status_led_state;
+                    digitalWrite(STATUS_LED_GPIO, status_led_state ? HIGH : LOW);
+                    digitalWrite(COMMS_LED_GPIO, status_led_state ? HIGH : LOW);
+                    status_led_last_toggle = millis();
+                }
             }
         }
-    }
 
-    // Choke status LED (GPIO 14 🔵): ON when servo is at CHOKE_ON position
-    digitalWrite(CHOKE_STATUS_LED_GPIO,
-                 (current_servo_position == CHOKE_ON) ? HIGH : LOW);
+        // Choke status LED (GPIO 14 🔵): ON when servo is at CHOKE_ON position
+        digitalWrite(CHOKE_STATUS_LED_GPIO,
+                     (current_servo_position == CHOKE_ON) ? HIGH : LOW);
 
-    // Actuator direction LEDs (GPIO 17, 18): based on last received command
-    uint8_t act_state = g_last_received_packet.actuator;
-    digitalWrite(ACTUATOR_UP_LED_GPIO, (act_state == ACTUATOR_UP) ? HIGH : LOW);
-    digitalWrite(ACTUATOR_DOWN_LED_GPIO, (act_state == ACTUATOR_DOWN) ? HIGH : LOW);
+        // Actuator direction LEDs (GPIO 17, 18): based on last received command
+        uint8_t act_state = g_last_received_packet.actuator;
+        digitalWrite(ACTUATOR_UP_LED_GPIO, (act_state == ACTUATOR_UP) ? HIGH : LOW);
+        digitalWrite(ACTUATOR_DOWN_LED_GPIO, (act_state == ACTUATOR_DOWN) ? HIGH : LOW);
 
-    // Comms activity LED (GPIO 16 🟡): brief flash (30ms) on each RX event (only when linked)
-    {
-        static unsigned long comms_led_on_time = 0;
-        if (g_esp_now_connected && g_comms_activity && comms_led_on_time == 0) {
-            g_comms_activity = false;
-            digitalWrite(COMMS_LED_GPIO, HIGH);
-            comms_led_on_time = millis();
-        }
-        g_comms_activity = false;  // Clear flag regardless
-        if (comms_led_on_time > 0 && millis() - comms_led_on_time >= 30) {
-            digitalWrite(COMMS_LED_GPIO, LOW);
-            comms_led_on_time = 0;
+        // Comms activity LED (GPIO 16 🟡): brief flash every Nth message (configurable)
+        {
+            static unsigned long comms_led_on_time = 0;
+            static unsigned int comms_counter = 0;
+            if (g_esp_now_connected && g_comms_activity) {
+                g_comms_activity = false;
+                if (++comms_counter >= COMMS_BLINK_EVERY_N) {
+                    comms_counter = 0;
+                    if (comms_led_on_time == 0) {
+                        digitalWrite(COMMS_LED_GPIO, HIGH);
+                        comms_led_on_time = millis();
+                    }
+                }
+            }
+            if (comms_led_on_time > 0 && millis() - comms_led_on_time >= 100) {
+                digitalWrite(COMMS_LED_GPIO, LOW);
+                comms_led_on_time = 0;
+            }
         }
     }
 
