@@ -270,38 +270,24 @@ void loop()
 
     failsafe_check();
     failsafe_update_led();
-
     // ================================================================
-    // Failsafe mode: all LEDs OFF except error LED (handled above)
-    // Use snapshot to prevent ISR race condition.
+    // Link down: failsafe tripped, or the RF link is not up. Both cases
+    // look identical — every LED OFF except the error LED, which is owned
+    // by failsafe_update_led() above. This matches the boot wait in setup().
+    // Snapshot failsafe_active once; it is written from the watchdog ISR.
     // ================================================================
-    bool fs_active = failsafe_active;  // snapshot once
+    bool fs_active = failsafe_active;
+    bool link_down = fs_active || !g_esp_now_connected;
 
-    if (fs_active) {
+    if (link_down) {
         digitalWrite(STATUS_LED_GPIO, LOW);
         digitalWrite(CHOKE_STATUS_LED_GPIO, LOW);
         digitalWrite(COMMS_LED_GPIO, LOW);
         digitalWrite(ACTUATOR_UP_LED_GPIO, LOW);
         digitalWrite(ACTUATOR_DOWN_LED_GPIO, LOW);
     } else {
-        // Status LED (GPIO 13 🟢): steady ON when linked, slow blink with comms during init
-        // Comms LED (GPIO 16 🟡): brief flash per RX when linked, slow blink with status during init
-        {
-            static unsigned long status_led_last_toggle = 0;
-            static bool status_led_state = false;
-            if (g_esp_now_connected) {
-                digitalWrite(STATUS_LED_GPIO, HIGH);
-                // Normal comms flash (handled below)
-            } else {
-                // Init phase: status + comms slow blink together (500ms)
-                if (millis() - status_led_last_toggle >= 500) {
-                    status_led_state = !status_led_state;
-                    digitalWrite(STATUS_LED_GPIO, status_led_state ? HIGH : LOW);
-                    digitalWrite(COMMS_LED_GPIO, status_led_state ? HIGH : LOW);
-                    status_led_last_toggle = millis();
-                }
-            }
-        }
+        // Status LED (GPIO 13 🟢): steady ON while the link is up
+        digitalWrite(STATUS_LED_GPIO, HIGH);
 
         // Choke status LED (GPIO 14 🔵): ON when servo is at CHOKE_ON position
         digitalWrite(CHOKE_STATUS_LED_GPIO,
@@ -316,7 +302,7 @@ void loop()
         {
             static unsigned long comms_led_on_time = 0;
             static unsigned int comms_counter = 0;
-            if (g_esp_now_connected && g_comms_activity) {
+            if (g_comms_activity) {
                 g_comms_activity = false;
                 if (++comms_counter >= COMMS_BLINK_EVERY_N) {
                     comms_counter = 0;
