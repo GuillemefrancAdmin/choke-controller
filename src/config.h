@@ -68,7 +68,14 @@
 #define SERVO_PWM_PERIOD_US  20000  // 1 / SERVO_PWM_FREQ_HZ
 
 #define SERVO_PULSE_RELEASED_US 1000  // choke OFF, 0 deg  - the safe position
-#define SERVO_PULSE_ENGAGED_US  1500  // choke ON,  90 deg
+// Measured on this servo, not assumed: 1500us landed at roughly half of 90deg,
+// and a 950us swing (pulse 1950) landed ~10deg short, so this unit runs at
+// about 11.9us/deg (950us / ~80deg) - coarser than the ~10.5us/deg a typical
+// SG90 datasheet implies, let alone the ~5.56us/deg the original 1500us value
+// assumed. 2070us is 1000 + 90*11.9, rounded. Re-verify on the bench and nudge
+// again if needed, or wire up the NVS trim in calibration.cpp (currently
+// unused) so this doesn't need a recompile next time.
+#define SERVO_PULSE_ENGAGED_US  2070  // choke ON,  90 deg (measured estimate)
 #define SERVO_PULSE_MIN_US       500  // clamp for trimmed pulse widths
 #define SERVO_PULSE_MAX_US      2500
 #define SERVO_TRAVEL_MS          200  // assumed time to reach a new position
